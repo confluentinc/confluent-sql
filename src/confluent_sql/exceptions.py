@@ -140,7 +140,7 @@ class ComputePoolExhaustedError(OperationalError):
 
 class StatementStoppedError(OperationalError):
     """
-    Exception raised when a streaming statement stops unexpectedly.
+    Exception raised when a statement stops unexpectedly.
 
     Streaming queries run indefinitely until externally stopped or deleted. When
     the statement enters a terminal phase (STOPPED, FAILED, COMPLETED), this
