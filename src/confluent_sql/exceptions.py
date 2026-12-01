@@ -140,11 +140,19 @@ class ComputePoolExhaustedError(OperationalError):
 
 class StatementStoppedError(OperationalError):
     """
-    Exception raised when a streaming statement stops unexpectedly.
+    Exception raised when a statement stops unexpectedly.
 
-    Streaming queries run indefinitely until externally stopped or deleted. When
-    the statement enters a terminal phase (STOPPED, FAILED, COMPLETED), this
-    exception is raised to indicate the unexpected termination.
+    It's raised in two places:
+
+    - `Cursor.execute()`, when the statement reaches STOPPED while execute() is still waiting for
+      it to be ready. That's before RUNNING for a streaming query or an append-only snapshot
+      query, and before COMPLETED for a snapshot statement that must finish, like CTAS or INSERT.
+      A requested stop (Console, REST call, or another thread) raises it. So does a snapshot
+      statement that fails at run time: a Confluent Cloud bug (FCP-5061) reports it STOPPED
+      instead of FAILED, with the misleading detail "This statement was stopped manually."
+    - `ChangelogCompressor.snapshots()`, when the streaming statement it reads has ended
+      (`cursor.may_have_results` turns False). Streaming queries run until they're stopped or
+      deleted, so any end is unexpected there.
 
     This is a subclass of OperationalError.
 

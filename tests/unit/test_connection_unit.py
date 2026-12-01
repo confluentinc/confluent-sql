@@ -26,13 +26,13 @@ from confluent_sql.connection import (
     connect,
 )
 from confluent_sql.connection import logger as connection_module_logger
-from confluent_sql.exceptions import RequestTimeoutError
+from confluent_sql.exceptions import RequestTimeoutError, StatementStoppedError
 from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.service_client import ServiceClient
-from confluent_sql.statement import HIDDEN_LABEL, LABEL_PREFIX, Statement
+from confluent_sql.statement import HIDDEN_LABEL, LABEL_PREFIX, Phase, Statement
 from confluent_sql.utils import DEFAULT_HTTP_TIMEOUT_SECS
 from tests.conftest import ConnectionFactory
-from tests.unit.conftest import StatementResponseFactory, as_dry_run
+from tests.unit.conftest import MockConnectionFactory, StatementResponseFactory, as_dry_run
 
 
 @pytest.fixture()
@@ -2854,6 +2854,36 @@ class TestComputePoolIdParameter:
         mock_cursor.execute.assert_called_once()
         call_kwargs = mock_cursor.execute.call_args.kwargs
         assert call_kwargs["compute_pool_id"] == "lfcp-streaming-pool"
+
+
+class TestExecuteDdlHelpers:
+    """Tests for Connection.execute_snapshot_ddl / execute_streaming_ddl over real cursors."""
+
+    def test_execute_snapshot_ddl_raises_when_ctas_stops(
+        self,
+        mock_connection_factory: MockConnectionFactory,
+        statement_response_factory: StatementResponseFactory,
+        mocker,
+    ):
+        """A snapshot CTAS that the server stops is raised out of execute_snapshot_ddl instead of
+        being returned as a (by then deleted) success; the cursor's close still reaps it."""
+        mock_conn = mock_connection_factory(None, None)
+        mock_conn._get_statement.side_effect = [  # type: ignore
+            statement_response_factory(
+                sql_kind="CREATE_TABLE_AS",
+                phase=phase,
+                null_schema=True,
+                status_detail="This statement was stopped manually.",
+            )
+            for phase in ("RUNNING", "STOPPED")
+        ]
+        mocker.patch("time.sleep", return_value=None)
+
+        with pytest.raises(StatementStoppedError) as exc_info:
+            Connection.execute_snapshot_ddl(mock_conn, "CREATE TABLE bad AS SELECT 1 AS n")
+
+        assert exc_info.value.phase == Phase.STOPPED
+        mock_conn.delete_statement.assert_called_once_with(exc_info.value.statement_name)  # type: ignore
 
 
 class TestDryRunStatement:

@@ -19,6 +19,7 @@ from .exceptions import (
     InterfaceError,
     OperationalError,
     ProgrammingError,
+    StatementStoppedError,
 )
 from .execution_mode import ExecutionMode
 from .polling import poll_until
@@ -236,6 +237,8 @@ class Cursor:
                 `properties` sets `sql.dry-run` to true (use `Connection.dry_run_statement()`).
             ProgrammingError: If the SQL statement is invalid
             OperationalError: If the statement cannot be executed
+            StatementStoppedError: If the statement stops before it is ready (a subclass of
+                OperationalError)
         """
         self._raise_if_closed()
 
@@ -821,10 +824,12 @@ class Cursor:
         return True
 
     def _raise_if_statement_is_broken(self) -> None:
-        """Raise an exception if self._statement is in a failed, degraded, or pool-exhausted state.
+        """Raise an exception if self._statement is in a failed, degraded, stopped, or
+        pool-exhausted state.
 
         Raises:
             OperationalError: If the statement is failed or degraded.
+            StatementStoppedError: If the statement is stopped (a subclass of OperationalError).
             ComputePoolExhaustedError: If the statement is pool-exhausted (a subclass of
                 OperationalError).
         """
@@ -845,6 +850,20 @@ class Cursor:
         if statement.is_degraded:
             raise OperationalError(
                 f"Statement '{statement.name}' is in DEGRADED state: {statement.status['detail']}"
+            )
+
+        # STOPPED is meant for a requested stop (Console, REST call, or another thread). But a
+        # Confluent Cloud bug (FCP-5061) reports a snapshot statement that fails at run time as
+        # STOPPED instead of FAILED, with the detail "This statement was stopped manually." That
+        # detail is wrong then, but it's the best we can pass on until FCP-5061 is fixed. Either
+        # way the statement stopped before it was ready, so it didn't succeed.
+        if statement.is_stopped:
+            raise StatementStoppedError(
+                f"Statement '{statement.name}' stopped before it was ready:"
+                f" {statement.status.get('detail', '')}",
+                statement_name=statement.name,
+                statement=statement,
+                phase=statement.phase,
             )
 
         # If was submitted to an overloaded compute pool, then at this
