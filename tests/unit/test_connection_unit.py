@@ -2868,7 +2868,7 @@ class TestExecuteDdlHelpers:
         """A snapshot CTAS that the server stops is raised out of execute_snapshot_ddl instead of
         being returned as a (by then deleted) success; the cursor's close still reaps it."""
         mock_conn = mock_connection_factory(None, None)
-        mock_conn._get_statement.side_effect = [
+        mock_conn._get_statement.side_effect = [  # type: ignore
             statement_response_factory(
                 sql_kind="CREATE_TABLE_AS",
                 phase=phase,
@@ -2883,7 +2883,7 @@ class TestExecuteDdlHelpers:
             Connection.execute_snapshot_ddl(mock_conn, "CREATE TABLE bad AS SELECT 1 AS n")
 
         assert exc_info.value.phase == Phase.STOPPED
-        mock_conn.delete_statement.assert_called_once_with(exc_info.value.statement_name)
+        mock_conn.delete_statement.assert_called_once_with(exc_info.value.statement_name)  # type: ignore
 
 
 class TestDryRunStatement:
