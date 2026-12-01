@@ -18,6 +18,10 @@ All notable changes to this dbapi driver will be documented in this file.
 
 - `connect()` / `Connection.__init__()` no longer log a warning when `cloud_provider` and/or `cloud_region` are passed alongside `endpoint`. The pair is not redundant: Artifacts scope their calls by it, and it cannot be inferred from a custom (e.g. private link) endpoint. The `endpoint` is still what Flink requests use. (#319)
 
+### Fixed
+
+- `Cursor.execute()` now raises `StatementStoppedError` (a subclass of `OperationalError`, with the server's status detail) when the statement reaches `STOPPED` while `execute()` is still waiting for it, instead of returning as if the statement were ready. A snapshot `CREATE TABLE ... AS SELECT` whose query fails at run time is reported `STOPPED` rather than `FAILED` by a Confluent Cloud bug (FCP-5061); `execute()`, `execute_snapshot_ddl()` and `execute_streaming_ddl()` used to return normally for it, leaving an empty table behind a reported success. A stop requested in the Console, through the REST API or from another thread also raises if it lands while `execute()` is waiting. `execute()` waits until a streaming statement reaches `RUNNING`, and until a snapshot CTAS or INSERT completes. Stopping a statement after `execute()` has returned, such as a streaming query that has reached `RUNNING` and may have produced results, behaves as before, and so does `stop_statement()`. (DBT-61)
+
 ## 0.9.0, 2026-11-16
 
 ### Changed - Breaking

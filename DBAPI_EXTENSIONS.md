@@ -1103,11 +1103,11 @@ All standard DB-API v2 exceptions are available:
 
 Additional exceptions for streaming query lifecycle:
 
-| Exception                   | Inherits From           | When Raised                                             |
-| --------------------------- | ----------------------- | ------------------------------------------------------- |
-| `StatementStoppedError`     | `OperationalError`      | Streaming statement stops unexpectedly during iteration |
-| `StatementDeletedError`     | `StatementStoppedError` | Statement was deleted (404 from server)                 |
-| `ComputePoolExhaustedError` | `OperationalError`      | Compute pool has no available resources                 |
+| Exception                   | Inherits From           | When Raised                                                                                                                |
+| --------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `StatementStoppedError`     | `OperationalError`      | Streaming statement stops unexpectedly during iteration, or any statement reaches `STOPPED` while `execute()` waits for it |
+| `StatementDeletedError`     | `StatementStoppedError` | Statement was deleted (404 from server)                                                                                    |
+| `ComputePoolExhaustedError` | `OperationalError`      | Compute pool has no available resources                                                                                    |
 
 **`StatementStoppedError` Attributes:**
 

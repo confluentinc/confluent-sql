@@ -716,6 +716,29 @@ class TestExecuteCtasDDL:
             results = cursor.fetchone()
             assert results == {"row_count": 5}
 
+    def test_execute_snapshot_ddl_ctas_raises_when_it_fails_at_run_time(
+        self,
+        populated_table_connection: Connection,
+        test_table_name: str,
+        auto_dropped_table_name: str,
+    ):
+        """Prove that a snapshot CTAS whose query fails at run time raises out of
+        execute_snapshot_ddl() instead of returning as a success."""
+
+        # c2 holds 'name1'..'name10', so the CAST fails on the first row, at run time: planning
+        # accepts it.
+        statement_text = f"""
+            CREATE TABLE `{auto_dropped_table_name}` AS
+                SELECT CAST(c2 AS INT) AS n FROM `{test_table_name}`
+        """
+
+        # OperationalError, not StatementStoppedError, on purpose: the test can't tell STOPPED from
+        # FAILED, so it keeps passing once FCP-5061 is fixed. Today Confluent Cloud reports this
+        # run-time failure as STOPPED (raised as StatementStoppedError); after the fix it's
+        # expected to end FAILED (raised as OperationalError). Either way it must raise.
+        with pytest.raises(OperationalError):
+            populated_table_connection.execute_snapshot_ddl(statement_text)
+
     def test_execute_ctas_streaming_mode_returns_at_running(
         self,
         populated_table_connection: Connection,
@@ -815,10 +838,10 @@ class TestExecuteMaterializedTableDDL:
             # which flips Statement.phase to DELETED (it overrides the underlying phase once
             # deleted -- see Statement.phase) -- so we can't read back "COMPLETED" directly here.
             # is_deleted only follows from a *deletable* terminal phase (COMPLETED/FAILED/
-            # STOPPED); FAILED would have raised OperationalError out of execute_streaming_ddl
-            # instead of returning, and nothing here ever requested a STOPPED, so reaching this
-            # line with is_deleted true and no exception raised is exactly the proof that the
-            # statement settled to COMPLETED.
+            # STOPPED); FAILED and STOPPED would both have raised OperationalError out of
+            # execute_streaming_ddl instead of returning, so reaching this line with is_deleted
+            # true and no exception raised is exactly the proof that the statement settled to
+            # COMPLETED.
             assert not statement.is_running
             assert statement.is_deleted
 

@@ -11,6 +11,7 @@ from confluent_sql.exceptions import (
     OperationalError,
     ProgrammingError,
     RequestTimeoutError,
+    StatementStoppedError,
 )
 from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.result_readers import ChangelogEventReader, ChangeloggedRow, FetchMetrics
@@ -722,6 +723,52 @@ class TestExecute:
 
         # Verify we only polled once (should return on first FAILED check)
         assert call_count[0] == 1
+
+    @pytest.mark.parametrize(
+        ("execution_mode", "sql_kind", "null_schema", "phases"),
+        [
+            (ExecutionMode.SNAPSHOT, "SELECT", False, ["PENDING", "STOPPED"]),
+            # A snapshot CTAS runs, then the server stops it on its own.
+            (ExecutionMode.SNAPSHOT_DDL, "CREATE_TABLE_AS", True, ["RUNNING", "STOPPED"]),
+            (ExecutionMode.STREAMING_QUERY, "SELECT", False, ["PENDING", "STOPPED"]),
+            (ExecutionMode.STREAMING_DDL, "CREATE_TABLE_AS", True, ["STOPPING", "STOPPED"]),
+        ],
+    )
+    def test_execute_raises_statement_stopped_error_when_statement_stops_while_waiting(
+        self,
+        mock_connection_cursor: Cursor,
+        statement_response_factory: StatementResponseFactory,
+        mocker,
+        execution_mode: ExecutionMode,
+        sql_kind: str,
+        null_schema: bool,
+        phases: list[str],
+    ):
+        """A statement that reaches STOPPED while execute() waits for it raises
+        StatementStoppedError, in every execution mode, instead of being returned as ready."""
+        mock_connection_cursor._execution_mode = execution_mode
+        mock_connection_cursor._connection._get_statement.side_effect = [  # type: ignore
+            statement_response_factory(
+                sql_kind=sql_kind,
+                phase=phase,
+                status_detail="This statement was stopped manually.",
+                null_schema=null_schema,
+            )
+            for phase in phases
+        ]
+
+        mocker.patch("time.sleep", return_value=None)
+        mocker.patch("time.monotonic", return_value=1000000.0)
+
+        with pytest.raises(
+            StatementStoppedError,
+            match=r"stopped before it was ready: This statement was stopped manually\.$",
+        ):
+            mock_connection_cursor.execute("SELECT 1")
+
+        # Kept polling through the earlier phase, then raised on STOPPED.
+        get_statement = mock_connection_cursor._connection._get_statement
+        assert get_statement.call_count == len(phases)  # type: ignore
 
     def test_streaming_non_ddl_normal_bounded_returns_on_running(
         self,
@@ -1675,12 +1722,35 @@ class TestArraysizeProperty:
 class TestRaiseIfStatementIsBroken:
     """Unit tests for Cursor._raise_if_statement_is_broken()."""
 
+    @pytest.mark.parametrize("phase", ["PENDING", "RUNNING", "COMPLETED", "STOPPING"])
     def test_does_nothing_for_healthy_statement(
+        self, cursor_with_statement_factory: CursorWithStatementFactory, phase: str
+    ):
+        """Test that no exception is raised for a healthy statement, or for one still STOPPING
+        (the readiness wait keeps polling until it settles)."""
+        cursor = cursor_with_statement_factory(phase=phase)
+        cursor._raise_if_statement_is_broken()
+
+    def test_raises_statement_stopped_error_for_stopped_statement(
         self, cursor_with_statement_factory: CursorWithStatementFactory
     ):
-        """Test that no exception is raised for a healthy statement."""
-        cursor = cursor_with_statement_factory(phase="RUNNING")
-        cursor._raise_if_statement_is_broken()
+        """Test that a STOPPED statement raises StatementStoppedError with the server's detail."""
+        cursor = cursor_with_statement_factory(
+            phase="STOPPED", status_detail="This statement was stopped manually."
+        )
+        assert cursor._statement is not None
+
+        with pytest.raises(StatementStoppedError) as exc_info:
+            cursor._raise_if_statement_is_broken()
+
+        exception = exc_info.value
+        assert str(exception) == (
+            f"Statement '{cursor._statement.name}' stopped before it was ready: This statement was"
+            " stopped manually."
+        )
+        assert exception.statement_name == cursor._statement.name
+        assert exception.statement is cursor._statement
+        assert exception.phase == Phase.STOPPED
 
     @pytest.mark.parametrize(
         ("phase", "status_detail", "expected_match"),
