@@ -732,9 +732,10 @@ class TestExecuteCtasDDL:
                 SELECT CAST(c2 AS INT) AS n FROM `{test_table_name}`
         """
 
-        # OperationalError, not StatementStoppedError: Confluent Cloud may end this statement
-        # STOPPED (raised as StatementStoppedError) or FAILED (raised as OperationalError), and
-        # either way it must raise.
+        # OperationalError, not StatementStoppedError, on purpose: the test can't tell STOPPED from
+        # FAILED, so it keeps passing once FCP-5061 is fixed. Today Confluent Cloud reports this
+        # run-time failure as STOPPED (raised as StatementStoppedError); after the fix it's
+        # expected to end FAILED (raised as OperationalError). Either way it must raise.
         with pytest.raises(OperationalError):
             populated_table_connection.execute_snapshot_ddl(statement_text)
 

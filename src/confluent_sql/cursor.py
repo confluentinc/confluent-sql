@@ -852,11 +852,15 @@ class Cursor:
                 f"Statement '{statement.name}' is in DEGRADED state: {statement.status['detail']}"
             )
 
-        # The statement stopped before it was ready, so it didn't succeed. The server can stop a
-        # statement by itself, e.g. after a run-time error, so this isn't always a requested stop.
+        # STOPPED is meant for a requested stop (Console, REST call, or another thread). But a
+        # Confluent Cloud bug (FCP-5061) reports a snapshot statement that fails at run time as
+        # STOPPED instead of FAILED, with the detail "This statement was stopped manually." That
+        # detail is wrong then, but it's the best we can pass on until FCP-5061 is fixed. Either
+        # way the statement stopped before it was ready, so it didn't succeed.
         if statement.is_stopped:
             raise StatementStoppedError(
-                f"Statement '{statement.name}' stopped: {statement.status.get('detail', '')}",
+                f"Statement '{statement.name}' stopped before it was ready:"
+                f" {statement.status.get('detail', '')}",
                 statement_name=statement.name,
                 statement=statement,
                 phase=statement.phase,

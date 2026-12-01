@@ -761,7 +761,8 @@ class TestExecute:
         mocker.patch("time.monotonic", return_value=1000000.0)
 
         with pytest.raises(
-            StatementStoppedError, match=r"stopped: This statement was stopped manually\.$"
+            StatementStoppedError,
+            match=r"stopped before it was ready: This statement was stopped manually\.$",
         ):
             mock_connection_cursor.execute("SELECT 1")
 
@@ -1744,7 +1745,8 @@ class TestRaiseIfStatementIsBroken:
 
         exception = exc_info.value
         assert str(exception) == (
-            f"Statement '{cursor._statement.name}' stopped: This statement was stopped manually."
+            f"Statement '{cursor._statement.name}' stopped before it was ready: This statement was"
+            " stopped manually."
         )
         assert exception.statement_name == cursor._statement.name
         assert exception.statement is cursor._statement
