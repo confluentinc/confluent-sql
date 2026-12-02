@@ -36,6 +36,7 @@ from confluent_sql.credentials import ControlPlaneSurface
 from confluent_sql.oauth.config import CCloudOAuthConfig
 from confluent_sql.oauth.provider import OAuthMetrics
 from confluent_sql.utils import DEFAULT_HTTP_TIMEOUT_SECS
+from tests.conftest import controlplane_httpx, install_controlplane_httpx, install_dataplane_httpx
 
 pytestmark = pytest.mark.oauth
 
@@ -366,9 +367,12 @@ class TestOauthCmkCapabilityGain:
         # Install the client directly (as test_connection_byoidc_unit.py does for the Flink
         # client) rather than driving the control-plane ServiceClient's own lazy construction, so
         # the mock transport is in place before any request fires.
-        conn._controlplane._client = httpx.Client(
-            base_url=conn._controlplane_endpoint,
-            transport=httpx.MockTransport(handler),
+        install_controlplane_httpx(
+            conn,
+            httpx.Client(
+                base_url=conn._transport.controlplane_endpoint,
+                transport=httpx.MockTransport(handler),
+            ),
         )
         try:
             assert conn._resolve_kafka_cluster_id() == "lkc-123"
@@ -380,7 +384,7 @@ class TestOauthCmkCapabilityGain:
         and the one control-plane client builds."""
         conn = _oauth_connect()
         try:
-            _ = conn._controlplane.httpx_client
+            _ = controlplane_httpx(conn)
             auths = [conn._credentials.for_surface(surface) for surface in ControlPlaneSurface]
         finally:
             conn.close()
@@ -651,10 +655,13 @@ def _connection_with_flaky_flink_auth(
     )
     conn._credentials.reauth_policy = reauth
     auth = _FlakyReauthAuth()
-    conn._dataplane._client = httpx.Client(  # noqa: SLF001
-        auth=auth,
-        base_url="https://flink.example.confluent.cloud",
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+    install_dataplane_httpx(
+        conn,
+        httpx.Client(  # noqa: SLF001
+            auth=auth,
+            base_url="https://flink.example.confluent.cloud",
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+        ),
     )
     return conn, auth
 
@@ -698,7 +705,7 @@ class TestReauthPolicy:
         reauth_mock = Mock()
         monkeypatch.setattr("confluent_sql.credentials.oauth_reauthenticate", reauth_mock)
         try:
-            response = conn._dataplane.request("/some/path")
+            response = conn._transport.dataplane_request("/some/path")
         finally:
             conn.close()
 
@@ -712,7 +719,7 @@ class TestReauthPolicy:
         monkeypatch.setattr("confluent_sql.credentials.oauth_reauthenticate", reauth_mock)
         try:
             with pytest.raises(ReauthenticationRequired):
-                conn._dataplane.request("/some/path")
+                conn._transport.dataplane_request("/some/path")
         finally:
             conn.close()
 
@@ -723,9 +730,12 @@ class TestReauthPolicy:
         """Artifact GETs take the retrying path (via `_send_untranslated`), which must go through
         `ConnectionCredentials.send_with_policy` like every other request path."""
         conn, auth = _connection_with_flaky_flink_auth("auto")
-        conn._controlplane._client = httpx.Client(  # noqa: SLF001
-            base_url="https://api.example.confluent.cloud",
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+        install_controlplane_httpx(
+            conn,
+            httpx.Client(  # noqa: SLF001
+                base_url="https://api.example.confluent.cloud",
+                transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+            ),
         )
         conn._credentials._surface_auth[ControlPlaneSurface.ARTIFACTS] = auth  # noqa: SLF001
         reauth_mock = Mock()
@@ -747,9 +757,12 @@ class TestReauthPolicy:
         swallow nor repeat it: `auto` reauthenticates exactly once inside the one attempt, and
         `raise` propagates after a single attempt."""
         conn, auth = _connection_with_flaky_flink_auth(policy)
-        conn._controlplane._client = httpx.Client(  # noqa: SLF001
-            base_url="https://api.example.confluent.cloud",
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+        install_controlplane_httpx(
+            conn,
+            httpx.Client(  # noqa: SLF001
+                base_url="https://api.example.confluent.cloud",
+                transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+            ),
         )
         conn._credentials._surface_auth[ControlPlaneSurface.CONNECT] = auth  # noqa: SLF001
         reauth_mock = Mock()
@@ -789,7 +802,7 @@ class TestOauthCloudInference:
 
         conn = _oauth_connect(cloud_provider="", cloud_region="", database="my_cluster")
 
-        assert conn._flink_endpoint == "https://flink.europe-west1.gcp.confluent.cloud"
+        assert conn._transport.flink_endpoint == "https://flink.europe-west1.gcp.confluent.cloud"
         assert conn._resolve_kafka_cluster_id() == "lkc-9"
         cmk.assert_called_once()
         assert cmk.call_args.args[0] is ControlPlaneSurface.CMK
@@ -823,7 +836,9 @@ class TestOauthCloudInference:
 
         if error is None:
             conn = _oauth_connect(**params)
-            assert conn._flink_endpoint == "https://flink.europe-west1.gcp.confluent.cloud"
+            assert (
+                conn._transport.flink_endpoint == "https://flink.europe-west1.gcp.confluent.cloud"
+            )
         else:
             with pytest.raises(error) as caught:
                 _oauth_connect(**params)
