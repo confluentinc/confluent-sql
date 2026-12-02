@@ -1,5 +1,6 @@
 import re
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -16,6 +17,8 @@ from confluent_sql.exceptions import (
 from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.result_readers import ChangelogEventReader, ChangeloggedRow, FetchMetrics
 from confluent_sql.statement import ChangelogRow, Op, Phase, Statement, WarningSeverity
+from confluent_sql.statements_api import StatementsApi
+from confluent_sql.types import RowTypeRegistry
 from tests.unit.conftest import (
     CursorWithStatementFactory,
     MockConnectionFactory,
@@ -2060,11 +2063,18 @@ class TestComputePoolIdParameter:
 
     def test_cursor_execute_rejects_non_string_compute_pool_id(self, mock_connection_factory):
         """Test that Cursor.execute() rejects non-string compute_pool_id values."""
-        # Create a mock connection but bind the REAL _execute_statement method
-        # so that validation logic runs
+        # Create a mock connection but bind the REAL _execute_statement method, over a real
+        # StatementsApi, so that validation logic runs
         mock_conn = mock_connection_factory(None, None)
-        # Replace the mocked _execute_statement with the real one
         mock_conn._execute_statement = types.MethodType(Connection._execute_statement, mock_conn)
+        mock_conn._build_statement_properties.return_value = {}
+        mock_conn._statements = StatementsApi(
+            Mock(),
+            organization_id="org-1",
+            environment_id="env-1",
+            default_compute_pool_id=lambda: None,
+            row_type_registry=RowTypeRegistry(),
+        )
 
         with (
             mock_conn.closing_cursor() as cursor,

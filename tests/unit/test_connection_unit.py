@@ -25,11 +25,13 @@ from confluent_sql.connection import (
     connect,
 )
 from confluent_sql.connection import logger as connection_module_logger
+from confluent_sql.context import BACKGROUND
 from confluent_sql.credentials import _resolve_api_credentials
 from confluent_sql.exceptions import RequestTimeoutError, StatementStoppedError
 from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.service_client import ServiceClient
 from confluent_sql.statement import HIDDEN_LABEL, LABEL_PREFIX, Phase, Statement
+from confluent_sql.statements_api import logger as statements_api_logger
 from confluent_sql.utils import DEFAULT_HTTP_TIMEOUT_SECS
 from tests.conftest import ConnectionFactory, controlplane_httpx, dataplane_httpx
 from tests.unit.conftest import MockConnectionFactory, StatementResponseFactory, as_dry_run
@@ -1446,7 +1448,7 @@ class TestConnectionDeleteStatement:
         statement._deleted = True
         assert statement.is_deleted
 
-        logger_info_spy = mocker.spy(connection_module_logger, "info")
+        logger_info_spy = mocker.spy(statements_api_logger, "info")
 
         invalid_credential_connection.delete_statement(statement)  # Should be a no-op
 
@@ -1848,18 +1850,18 @@ class TestGetStatement:
         """Test getting a statement by string name."""
         statement_data = statement_response_factory(name="my-statement")
 
-        # Mock _get_statement to return the statement data
+        # Mock the API's raw read to return the statement data
         get_statement_mock = mocker.patch.object(
-            invalid_credential_connection,
-            "_get_statement",
+            invalid_credential_connection._statements,
+            "get_raw",
             return_value=statement_data,
         )
 
         # Call get_statement with string name
         result = invalid_credential_connection.get_statement("my-statement")
 
-        # Verify _get_statement was called with correct name
-        get_statement_mock.assert_called_once_with("my-statement")
+        # Verify the read was made for the right name
+        get_statement_mock.assert_called_once_with("my-statement", ctx=BACKGROUND)
 
         # Verify we got a Statement object back
         assert isinstance(result, Statement)
@@ -1879,19 +1881,19 @@ class TestGetStatement:
             invalid_credential_connection._row_type_registry, statement_data
         )
 
-        # Mock _get_statement to return updated data
+        # Mock the API's raw read to return updated data
         updated_data = statement_response_factory(name="existing-statement")
         get_statement_mock = mocker.patch.object(
-            invalid_credential_connection,
-            "_get_statement",
+            invalid_credential_connection._statements,
+            "get_raw",
             return_value=updated_data,
         )
 
         # Call get_statement with Statement object
         result = invalid_credential_connection.get_statement(initial_statement)
 
-        # Verify _get_statement was called with the statement name
-        get_statement_mock.assert_called_once_with("existing-statement")
+        # Verify the read was made for the statement's name
+        get_statement_mock.assert_called_once_with("existing-statement", ctx=BACKGROUND)
 
         # Verify we got a Statement object back
         assert isinstance(result, Statement)
@@ -1977,15 +1979,15 @@ class TestGetStatement:
         """Test that get_statement logs the operation."""
         statement_data = statement_response_factory(name="log-test-statement")
 
-        # Mock _get_statement
+        # Mock the API's raw read
         mocker.patch.object(
-            invalid_credential_connection,
-            "_get_statement",
+            invalid_credential_connection._statements,
+            "get_raw",
             return_value=statement_data,
         )
 
         # Spy on logger.info
-        logger_info_spy = mocker.spy(connection_module_logger, "info")
+        logger_info_spy = mocker.spy(statements_api_logger, "info")
 
         # Call get_statement
         invalid_credential_connection.get_statement("log-test-statement")
@@ -2714,7 +2716,7 @@ class TestComputePoolIdParameter:
         )
 
         # Patch logger.info to verify override message
-        mock_log_info = mocker.patch("confluent_sql.connection.logger.info")
+        mock_log_info = mocker.patch("confluent_sql.statements_api.logger.info")
 
         # Call _execute_statement with a custom compute_pool_id
         invalid_credential_connection._execute_statement(
@@ -2770,7 +2772,7 @@ class TestComputePoolIdParameter:
             "request",
             return_value=mock_response,
         )
-        mock_log_info = mocker.patch("confluent_sql.connection.logger.info")
+        mock_log_info = mocker.patch("confluent_sql.statements_api.logger.info")
 
         poolless_connection._execute_statement("SELECT 1", ExecutionMode.SNAPSHOT)
 
@@ -2797,7 +2799,7 @@ class TestComputePoolIdParameter:
             "request",
             return_value=mock_response,
         )
-        mock_log_info = mocker.patch("confluent_sql.connection.logger.info")
+        mock_log_info = mocker.patch("confluent_sql.statements_api.logger.info")
 
         poolless_connection._execute_statement(
             "SELECT 1", ExecutionMode.SNAPSHOT, compute_pool_id="lfcp-explicit"
@@ -2831,7 +2833,7 @@ class TestComputePoolIdParameter:
             "request",
             return_value=mock_response,
         )
-        mock_log_info = mocker.patch("confluent_sql.connection.logger.info")
+        mock_log_info = mocker.patch("confluent_sql.statements_api.logger.info")
 
         invalid_credential_connection._execute_statement(
             "SELECT 1", ExecutionMode.SNAPSHOT, compute_pool_id=falsy_per_call_pool
