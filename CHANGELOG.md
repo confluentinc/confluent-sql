@@ -9,6 +9,8 @@ All notable changes to this dbapi driver will be documented in this file.
 - Python 3.15 is now a listed supported version, and CI runs the unit tests on every supported Python (3.11 through 3.15). (#316)
 - `Connection.cloud_provider` and `Connection.cloud_region`, read-only properties typed `str | None` exposing the cloud and region the connection resolved: as supplied to `connect()`, or inferred from the database's Kafka cluster (lowercased provider). Both are `None` when the connection was made with only an `endpoint`. (#322)
 
+- The package now ships a `py.typed` marker (PEP 561), so type checkers use its inline annotations in downstream projects.
+
 ### Changed - Breaking
 
 - The minimum supported Python is now 3.11 (`requires-python = ">=3.11"`); Python 3.10 reached end of life on 2026-10-31. (#316)
