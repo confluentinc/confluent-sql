@@ -4,11 +4,10 @@ from typing import Any, TypeAlias
 import pytest
 
 from confluent_sql import OperationalError
-from confluent_sql.connection import Connection
 from confluent_sql.exceptions import InterfaceError
 from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.statement import Op, Phase, Schema, Statement, StatementWarning, WarningSeverity
-from confluent_sql.types import StatementTypeConverter
+from confluent_sql.types import RowTypeRegistry, StatementTypeConverter
 from tests.unit.conftest import StatementFactory, StatementResponseFactory, as_dry_run
 
 """Unit tests over Statement class."""
@@ -62,7 +61,9 @@ class TestStatementDescriptionProperty:
     """Tests for Statement.description property."""
 
     def test_description_present(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that description property returns correct value when present."""
         statement_json = statement_response_factory(
@@ -74,7 +75,7 @@ class TestStatementDescriptionProperty:
                 },
             ]
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         # (name, type_code, display_size, internal_size, precision, scale, null_ok)
         assert statement.description == [
@@ -83,11 +84,13 @@ class TestStatementDescriptionProperty:
         ]
 
     def test_description_absent(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that description property returns None when no schema(yet)."""
         statement_json = statement_response_factory(null_schema=True)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.description is None
 
 
@@ -95,35 +98,43 @@ class TestStatementProperties:
     """Tests for various Statement properties."""
 
     def test_compute_pool_id(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that compute_pool_id property returns correct value."""
         statement_json = statement_response_factory(compute_pool_id="test-pool-id")
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.compute_pool_id == "test-pool-id"
 
     def test_principal(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that principal property returns correct value."""
         statement_json = statement_response_factory(principal="test-principal")
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.principal == "test-principal"
 
     def test_phase_property(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that phase property returns correct Phase enum."""
         statement_json = statement_response_factory(phase="RUNNING")
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.phase == Phase.RUNNING
 
     def test_phase_when_deleted(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that phase property returns DELETED when statement is deleted."""
         statement_json = statement_response_factory()
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         # Simulate client-side deletion
         statement.set_deleted()
         assert statement.phase == Phase.DELETED
@@ -139,14 +150,14 @@ class TestStatementProperties:
     )
     def test_is_running(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
         expected: bool,
     ):
         """Test that is_running property returns correct boolean."""
         statement_json = statement_response_factory(phase=phase)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.is_running == expected
 
     @pytest.mark.parametrize(
@@ -161,7 +172,7 @@ class TestStatementProperties:
     )
     def test_is_stopped_and_is_stopping(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
         expected_stopped: bool,
@@ -169,32 +180,46 @@ class TestStatementProperties:
     ):
         """is_stopped is true only for STOPPED; is_stopping only for STOPPING."""
         statement_json = statement_response_factory(phase=phase)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.is_stopped == expected_stopped
         assert statement.is_stopping == expected_stopping
 
     def test_stop_requested_reflects_spec_stopped(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """stop_requested mirrors spec.stopped -- true once a stop has been requested, even while
         the phase still reports RUNNING (the server transitions phase asynchronously)."""
         not_yet = statement_response_factory(name="s", phase="RUNNING")
         assert not_yet["spec"]["stopped"] is False
-        assert Statement.from_response(mock_connection, not_yet).stop_requested is False
+        assert Statement.from_response(row_type_registry, not_yet).stop_requested is False
 
         requested = statement_response_factory(name="s", phase="RUNNING")
         requested["spec"]["stopped"] = True
-        assert Statement.from_response(mock_connection, requested).stop_requested is True
+        assert Statement.from_response(row_type_registry, requested).stop_requested is True
+
+    def test_statement_holds_a_registry_not_a_connection(
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
+    ):
+        """A parsed Statement is a value object plus the one thing it needs to convert ROWs; it
+        no longer carries a live Connection."""
+        statement = Statement.from_response(row_type_registry, statement_response_factory())
+
+        assert statement.row_type_registry is row_type_registry
+        assert not hasattr(statement, "connection")
 
     def test_type_converter_raises_if_no_schema(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that type_converter property raises if statement has no schema."""
         # Create a statement response with no schema.
         statement_json = statement_response_factory(null_schema=True)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         with pytest.raises(
             InterfaceError,
@@ -204,44 +229,50 @@ class TestStatementProperties:
 
     def test_type_converter_returns_converter(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that type_converter property returns a StatementTypeConverter
         when schema is present."""
         statement_json = statement_response_factory()
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         type_converter = statement.type_converter
         assert isinstance(type_converter, StatementTypeConverter)
 
     def test_has_schema_for_query_statement(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that has_schema() returns True for query statements (SELECT, etc.)."""
         # SELECT is the default sql_kind in the factory
         statement_json = statement_response_factory(sql_kind="SELECT")
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.has_schema() is True
         assert statement.schema is not None
 
     def test_has_schema_for_ddl_statement(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that has_schema() returns False for DDL statements (CREATE TABLE, etc.)."""
         # DDL statements have null_schema=True (no result set)
         statement_json = statement_response_factory(sql_kind="CREATE_TABLE", null_schema=True)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.has_schema() is False
         assert statement.schema is None  # Legitimate None for DDL
 
     def test_has_schema_raises_when_traits_unavailable(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that has_schema() raises InterfaceError when traits are unavailable."""
         # FAILED statements have no traits
         statement_json = statement_response_factory(phase="FAILED")
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         # has_schema() should raise InterfaceError because it needs to check sql_kind
         # which requires traits to be available
@@ -249,45 +280,55 @@ class TestStatementProperties:
             statement.has_schema()
 
     def test_is_ddl_for_pure_ddl_statement(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_ddl() returns True for pure DDL statements."""
         statement_json = statement_response_factory(sql_kind="CREATE_TABLE", null_schema=True)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.is_ddl is True
 
     def test_is_ddl_for_impure_ddl_statement(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_ddl() returns True for impure DDL (CTAS)."""
         statement_json = statement_response_factory(sql_kind="CREATE_TABLE_AS", null_schema=True)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.is_ddl is True
         assert statement.has_schema() is False  # CTAS has no schema
 
     def test_is_ddl_for_query_statement(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_ddl() returns False for query statements."""
         statement_json = statement_response_factory(sql_kind="SELECT")
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.is_ddl is False
 
     def test_has_schema_for_ctas_statement(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that has_schema() returns False for CTAS statements."""
         statement_json = statement_response_factory(sql_kind="CREATE_TABLE_AS", null_schema=True)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.has_schema() is False
         assert statement.schema is None
 
     def test_ctas_is_impure_ddl(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that CTAS is DDL but not pure DDL (impure DDL that can stream)."""
         statement_json = statement_response_factory(sql_kind="CREATE_TABLE_AS", null_schema=True)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         # CTAS is impure DDL: is_ddl=True, is_pure_ddl=False
         assert statement.is_ddl is True, "CTAS should be detected as DDL"
@@ -310,12 +351,12 @@ class TestStatementProperties:
         self,
         phase: Phase,
         expected: bool,
-        mock_connection,
+        row_type_registry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test Statement.is_deletable property."""
         statement = Statement.from_response(
-            mock_connection,
+            row_type_registry,
             statement_response_factory(phase=phase.name),
         )
         assert statement.is_deletable == expected
@@ -336,12 +377,12 @@ class TestStatementProperties:
         self,
         phase: Phase,
         expected: bool,
-        mock_connection,
+        row_type_registry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test Statement.is_degraded property."""
         statement = Statement.from_response(
-            mock_connection,
+            row_type_registry,
             statement_response_factory(phase=phase.name),
         )
         assert statement.is_degraded == expected
@@ -353,24 +394,24 @@ class TestStatementProperties:
     def test_is_append_only_property(
         self,
         is_append_only: bool,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_append_only property returns correct value."""
         statement_json = statement_response_factory(is_append_only=is_append_only)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.is_append_only is is_append_only
 
     def test_is_append_only_raises_when_no_traits(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_append_only property raises InterfaceError when
         failed statement traits are missing."""
 
         statement_json = statement_response_factory(phase="FAILED")
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         with pytest.raises(
             InterfaceError,
@@ -380,12 +421,12 @@ class TestStatementProperties:
 
     def test_is_deleted_property(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_deleted property returns correct value."""
         statement_json = statement_response_factory()
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.is_deleted is False
 
         # Simulate deletion
@@ -402,24 +443,24 @@ class TestStatementProperties:
     def test_sql_kind_property(
         self,
         sql_kind: str,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that sql_kind property returns correct value."""
         statement_json = statement_response_factory(sql_kind=sql_kind)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.sql_kind == sql_kind
 
     def test_sql_kind_raises_when_no_traits(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that sql_kind property raises InterfaceError when
         failed statement traits are missing."""
 
         statement_json = statement_response_factory(phase="FAILED")
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         with pytest.raises(
             InterfaceError,
@@ -449,24 +490,24 @@ class TestStatementProperties:
         self,
         sql_kind: str,
         expected: bool,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_pure_ddl property correctly identifies pure DDL statements."""
         statement_json = statement_response_factory(sql_kind=sql_kind)
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.is_pure_ddl == expected
 
     def test_is_pure_ddl_raises_when_no_traits(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_pure_ddl property raises InterfaceError when
         failed statement traits are missing."""
 
         statement_json = statement_response_factory(phase="FAILED")
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         with pytest.raises(
             InterfaceError,
@@ -476,13 +517,13 @@ class TestStatementProperties:
 
     def test_scaling_status_present(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that scaling_status property returns the scaling status when present."""
         statement_json = statement_response_factory()
         # The default factory includes a scaling_status
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         scaling_status = statement.scaling_status
         assert isinstance(scaling_status, dict)
@@ -492,28 +533,28 @@ class TestStatementProperties:
 
     def test_scaling_status_absent(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that scaling_status property returns empty dict when absent."""
         statement_json = statement_response_factory()
         # Remove scaling_status from the response
         del statement_json["status"]["scaling_status"]
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         scaling_status = statement.scaling_status
         assert scaling_status == {}
 
     def test_scaling_status_with_pool_exhausted(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that scaling_status property correctly returns POOL_EXHAUSTED state."""
         statement_json = statement_response_factory(phase="PENDING")
         # Modify the scaling_status to indicate pool exhaustion
         statement_json["status"]["scaling_status"]["scaling_state"] = "POOL_EXHAUSTED"
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         scaling_status = statement.scaling_status
         assert scaling_status["scaling_state"] == "POOL_EXHAUSTED"
@@ -532,40 +573,40 @@ class TestStatementProperties:
         phase: str,
         scaling_state: str,
         expected: bool,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_pool_exhausted property correctly identifies pool exhaustion state."""
         statement_json = statement_response_factory(phase=phase)
         statement_json["status"]["scaling_status"]["scaling_state"] = scaling_state
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         assert statement.is_pool_exhausted == expected
 
     def test_is_pool_exhausted_no_scaling_status(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_pool_exhausted returns False when scaling_status is absent."""
         statement_json = statement_response_factory(phase="PENDING")
         # Remove scaling_status entirely
         del statement_json["status"]["scaling_status"]
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         # Should return False when no scaling_status is present
         assert statement.is_pool_exhausted is False
 
     def test_is_pool_exhausted_no_scaling_state(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that is_pool_exhausted returns False when scaling_state is absent."""
         statement_json = statement_response_factory(phase="PENDING")
         # Remove just the scaling_state key
         del statement_json["status"]["scaling_status"]["scaling_state"]
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         # Should return False when scaling_state is not present
         assert statement.is_pool_exhausted is False
@@ -576,31 +617,31 @@ class TestWarnings:
 
     def test_warnings_absent(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that warnings property returns an empty list when the key is absent."""
         statement_json = statement_response_factory()
         del statement_json["status"]["warnings"]
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         assert statement.warnings == []
 
     def test_warnings_empty(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that warnings property returns an empty list when the key is present but empty."""
         statement_json = statement_response_factory()
 
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         assert statement.warnings == []
 
     def test_warnings_present(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that warnings property parses a single warning into a StatementWarning."""
@@ -617,7 +658,7 @@ class TestWarnings:
                 }
             ]
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         assert statement.warnings == [
             StatementWarning(
@@ -634,7 +675,7 @@ class TestWarnings:
 
     def test_warnings_multiple_preserve_order(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that multiple warnings are all parsed and returned in response order."""
@@ -654,7 +695,7 @@ class TestWarnings:
                 },
             ]
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         warnings = statement.warnings
         assert len(warnings) == 2
@@ -677,7 +718,7 @@ class TestWarnings:
 
     def test_warnings_unrecognized_severity_maps_to_unknown(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """Test that a severity value not yet known to this driver parses to UNKNOWN
@@ -693,7 +734,7 @@ class TestWarnings:
                 }
             ]
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
 
         warnings = statement.warnings
         assert len(warnings) == 1
@@ -736,14 +777,18 @@ class TestStatementFromResponse:
     """Tests for Statement.from_response class method error paths."""
 
     def test_hates_unknown_status_phase(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that from_response raises on unknown status.phase."""
         with pytest.raises(OperationalError, match="Received an unknown phase for statement"):
-            Statement.from_response(mock_connection, statement_response_factory(phase="UNKNOWN"))
+            Statement.from_response(row_type_registry, statement_response_factory(phase="UNKNOWN"))
 
     def test_hates_missing_keys(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that from_response raises if required keys are missing."""
         incomplete_json = statement_response_factory()
@@ -752,10 +797,12 @@ class TestStatementFromResponse:
         with pytest.raises(
             OperationalError, match="Error parsing statement response, missing 'spec'"
         ):
-            Statement.from_response(mock_connection, incomplete_json)
+            Statement.from_response(row_type_registry, incomplete_json)
 
     def test_hates_non_failed_statement_without_traits(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that from_response raises defensively if a non-FAILED statement lacks traits.
 
@@ -770,7 +817,7 @@ class TestStatementFromResponse:
             OperationalError,
             match="Received statement .* in phase .* without traits.*unexpected",
         ):
-            Statement.from_response(mock_connection, response)
+            Statement.from_response(row_type_registry, response)
 
     @pytest.mark.parametrize(
         "make_traits_absent",
@@ -782,7 +829,7 @@ class TestStatementFromResponse:
     )
     def test_allows_pending_statement_without_traits(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         make_traits_absent: Callable[[dict[str, Any]], None],
     ):
@@ -797,12 +844,14 @@ class TestStatementFromResponse:
         response = statement_response_factory(phase="PENDING")
         make_traits_absent(response["status"])
 
-        statement = Statement.from_response(mock_connection, response)
+        statement = Statement.from_response(row_type_registry, response)
         assert statement.traits is None
         assert statement.phase == Phase.PENDING
 
     def test_parses_row_result_schema(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that from_response correctly parses a statement response with
         a schema that includes a two-member ROW type column."""
@@ -827,7 +876,7 @@ class TestStatementFromResponse:
                 }
             ]
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.schema is not None
         assert len(statement.schema.columns) == 1
         row_column = statement.schema.columns[0]
@@ -855,7 +904,9 @@ class TestSchemaParsing:
 
     @pytest.fixture()
     def schema_factory(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ) -> SchemaFactory:
         def _schema_maker(
             schema_columns: list[dict[str, Any]],
@@ -863,7 +914,7 @@ class TestSchemaParsing:
             statement_dict = statement_response_factory(
                 schema_columns=schema_columns,
             )
-            statement = Statement.from_response(mock_connection, statement_dict)
+            statement = Statement.from_response(row_type_registry, statement_dict)
             assert statement.schema is not None
             return statement.schema
 
@@ -996,32 +1047,38 @@ class TestStatementEndUserLabels:
     """Tests for Statement.end_user_labels property."""
 
     def test_labels_present(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that end_user_labels property returns correct prefix-stripped labels
         when present."""
         statement_json = statement_response_factory(
             labels={"user.confluent.io/foo": "true", "user.confluent.io/bar": "true"},
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.end_user_labels == ["foo", "bar"]
 
     def test_empty_labels(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that end_user_labels property returns empty list when labels are empty."""
         statement_json = statement_response_factory()
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.end_user_labels == []
 
     def test_missing_metadata_labels_dict_raises(
-        self, mock_connection: Connection, statement_response_factory: StatementResponseFactory
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
     ):
         """Test that end_user_labels property raises when metadata has no labels member."""
         statement_json = statement_response_factory()
         # Remove end_user_labels from the response
         del statement_json["metadata"]["labels"]
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         with pytest.raises(InterfaceError):
             _ = statement.end_user_labels
 
@@ -1038,7 +1095,7 @@ class TestStatementCanFetchResults:
     @pytest.mark.parametrize("phase", ["PENDING", "RUNNING"])
     def test_snapshot_mode_bounded_non_append_only_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1049,13 +1106,13 @@ class TestStatementCanFetchResults:
             is_bounded=True,
             is_append_only=False,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.SNAPSHOT)
 
     @pytest.mark.parametrize("phase", ["COMPLETED", "STOPPED", "FAILED"])
     def test_snapshot_mode_bounded_non_append_only_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1065,13 +1122,13 @@ class TestStatementCanFetchResults:
             is_bounded=True,
             is_append_only=False,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.SNAPSHOT)
 
     @pytest.mark.parametrize("phase", ["PENDING"])
     def test_snapshot_mode_bounded_append_only_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1081,13 +1138,13 @@ class TestStatementCanFetchResults:
             is_bounded=True,
             is_append_only=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.SNAPSHOT)
 
     @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_snapshot_mode_bounded_append_only_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1100,13 +1157,13 @@ class TestStatementCanFetchResults:
             is_bounded=True,
             is_append_only=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.SNAPSHOT)
 
     @pytest.mark.parametrize("phase", ["PENDING", "RUNNING"])
     def test_snapshot_ddl_ctas_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1121,13 +1178,13 @@ class TestStatementCanFetchResults:
             sql_kind="CREATE_TABLE_AS",
             null_schema=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.SNAPSHOT_DDL)
 
     @pytest.mark.parametrize("phase", ["COMPLETED", "STOPPED", "FAILED"])
     def test_snapshot_ddl_ctas_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1139,13 +1196,13 @@ class TestStatementCanFetchResults:
             sql_kind="CREATE_TABLE_AS",
             null_schema=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.SNAPSHOT_DDL)
 
     @pytest.mark.parametrize("phase", ["PENDING", "RUNNING"])
     def test_snapshot_insert_into_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1161,13 +1218,13 @@ class TestStatementCanFetchResults:
             sql_kind="INSERT_INTO",
             null_schema=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.SNAPSHOT)
 
     @pytest.mark.parametrize("phase", ["COMPLETED", "STOPPED", "FAILED"])
     def test_snapshot_insert_into_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1179,13 +1236,13 @@ class TestStatementCanFetchResults:
             sql_kind="INSERT_INTO",
             null_schema=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.SNAPSHOT)
 
     @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_ddl_insert_into_pipeline_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1199,13 +1256,13 @@ class TestStatementCanFetchResults:
             sql_kind="INSERT_INTO",
             null_schema=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
     @pytest.mark.parametrize("phase", ["PENDING"])
     def test_streaming_ddl_insert_into_pipeline_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1217,13 +1274,13 @@ class TestStatementCanFetchResults:
             sql_kind="INSERT_INTO",
             null_schema=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
     @pytest.mark.parametrize("phase", ["PENDING", "RUNNING"])
     def test_streaming_query_bounded_non_append_only_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1234,13 +1291,13 @@ class TestStatementCanFetchResults:
             is_append_only=False,
             sql_kind="SELECT",
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
 
     @pytest.mark.parametrize("phase", ["COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_query_bounded_non_append_only_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1251,13 +1308,13 @@ class TestStatementCanFetchResults:
             is_append_only=False,
             sql_kind="SELECT",
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
 
     @pytest.mark.parametrize("phase", ["PENDING"])
     def test_streaming_query_bounded_append_only_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1267,13 +1324,13 @@ class TestStatementCanFetchResults:
             is_bounded=True,
             is_append_only=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
 
     @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_query_bounded_append_only_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1283,13 +1340,13 @@ class TestStatementCanFetchResults:
             is_bounded=True,
             is_append_only=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
 
     @pytest.mark.parametrize("phase", ["PENDING"])
     def test_streaming_query_unbounded_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1299,13 +1356,13 @@ class TestStatementCanFetchResults:
             is_bounded=False,
             is_append_only=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
 
     @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_query_unbounded_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1315,7 +1372,7 @@ class TestStatementCanFetchResults:
             is_bounded=False,
             is_append_only=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
 
     @pytest.mark.parametrize(
@@ -1331,7 +1388,7 @@ class TestStatementCanFetchResults:
     @pytest.mark.parametrize("phase", ["PENDING", "RUNNING"])
     def test_streaming_ddl_pure_ddl_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
         sql_kind: str,
@@ -1352,7 +1409,7 @@ class TestStatementCanFetchResults:
             phase=phase,
             sql_kind=sql_kind,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
     @pytest.mark.parametrize(
@@ -1368,7 +1425,7 @@ class TestStatementCanFetchResults:
     @pytest.mark.parametrize("phase", ["COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_ddl_pure_ddl_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
         sql_kind: str,
@@ -1378,13 +1435,13 @@ class TestStatementCanFetchResults:
             phase=phase,
             sql_kind=sql_kind,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
     @pytest.mark.parametrize("phase", ["PENDING", "RUNNING"])
     def test_streaming_ddl_bounded_non_append_only_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1395,13 +1452,13 @@ class TestStatementCanFetchResults:
             is_append_only=False,
             sql_kind="SELECT",
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
     @pytest.mark.parametrize("phase", ["COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_ddl_bounded_non_append_only_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1412,13 +1469,13 @@ class TestStatementCanFetchResults:
             is_append_only=False,
             sql_kind="SELECT",
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
     @pytest.mark.parametrize("phase", ["PENDING"])
     def test_streaming_ddl_unbounded_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1428,13 +1485,13 @@ class TestStatementCanFetchResults:
             is_bounded=False,
             is_append_only=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
     @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_ddl_unbounded_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
@@ -1444,7 +1501,7 @@ class TestStatementCanFetchResults:
             is_bounded=False,
             is_append_only=True,
         )
-        statement = Statement.from_response(mock_connection, statement_json)
+        statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
     @pytest.mark.parametrize(
@@ -1453,7 +1510,7 @@ class TestStatementCanFetchResults:
     )
     def test_pending_without_traits_not_ready(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         execution_mode: ExecutionMode,
     ):
@@ -1463,7 +1520,7 @@ class TestStatementCanFetchResults:
         response = statement_response_factory(phase="PENDING")
         response["status"]["traits"] = None
 
-        statement = Statement.from_response(mock_connection, response)
+        statement = Statement.from_response(row_type_registry, response)
         assert not statement.can_fetch_results(execution_mode)
 
 
@@ -1476,33 +1533,33 @@ class TestStatementDryRun:
     )
     def test_is_dry_run_reads_echoed_property(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         value: Any,
         expected: bool,
     ):
         response = as_dry_run(statement_response_factory(), value)
-        assert Statement.from_response(mock_connection, response).is_dry_run is expected
+        assert Statement.from_response(row_type_registry, response).is_dry_run is expected
 
     def test_is_dry_run_false_without_property(self, statement_factory: StatementFactory):
         assert statement_factory().is_dry_run is False
 
     def test_is_dry_run_false_when_properties_is_null(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         """`spec.properties` may come back as JSON null; is_dry_run must not raise."""
         response = statement_response_factory()
         response["spec"]["properties"] = None
-        assert Statement.from_response(mock_connection, response).is_dry_run is False
+        assert Statement.from_response(row_type_registry, response).is_dry_run is False
 
     def test_from_response_accepts_empty_uid(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
     ):
         response = as_dry_run(statement_response_factory(name="dry-1"))
-        statement = Statement.from_response(mock_connection, response)
+        statement = Statement.from_response(row_type_registry, response)
         assert statement.statement_id == ""
         assert statement.name == "dry-1"

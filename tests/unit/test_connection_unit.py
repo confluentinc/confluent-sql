@@ -512,7 +512,7 @@ class TestConnectionStopStatement:
 
         if by_object:
             running = Statement.from_response(
-                invalid_credential_connection,
+                invalid_credential_connection._row_type_registry,
                 statement_response_factory(name="stmt-1", phase="RUNNING"),
             )
             target = running
@@ -535,7 +535,7 @@ class TestConnectionStopStatement:
             dataplane_httpx(invalid_credential_connection), "request"
         )
         already_stopped = Statement.from_response(
-            invalid_credential_connection,
+            invalid_credential_connection._row_type_registry,
             statement_response_factory(name="stmt-1", phase="STOPPED", stopped=True),
         )
 
@@ -1438,7 +1438,7 @@ class TestConnectionDeleteStatement:
     ):
         # Make a mock statement
         statement = Statement.from_response(
-            invalid_credential_connection,
+            invalid_credential_connection._row_type_registry,
             statement_response_factory(),
         )
 
@@ -1875,7 +1875,9 @@ class TestGetStatement:
         statement_data = statement_response_factory(name="existing-statement")
 
         # Create an initial Statement object
-        initial_statement = Statement.from_response(invalid_credential_connection, statement_data)
+        initial_statement = Statement.from_response(
+            invalid_credential_connection._row_type_registry, statement_data
+        )
 
         # Mock _get_statement to return updated data
         updated_data = statement_response_factory(name="existing-statement")

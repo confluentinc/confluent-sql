@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import Counter
+from collections import Counter, namedtuple
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -18,9 +18,6 @@ from confluent_sql.exceptions import DataError, InterfaceError, TypeMismatchErro
 from confluent_sql.statement_properties import Property, PropertyValue
 from confluent_sql.utils import decode_sql_hex_literal
 from confluent_sql.variant import VariantValue
-
-if TYPE_CHECKING:
-    from .connection import Connection
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +41,7 @@ __all__ = [
     "StatementTypeConverter",
     "TypeConverter",
     "convert_statement_parameters",
+    "RowTypeRegistry",
     "SqlNone",
     "YearMonthInterval",
     "TypeMismatchError",
@@ -177,10 +175,10 @@ class StatementTypeConverter:
     _schema: Schema
     _type_converters: list[TypeConverter]
 
-    def __init__(self, connection: Connection, schema: Schema):
+    def __init__(self, row_type_registry: RowTypeRegistry, schema: Schema):
         self._schema = schema
         self._type_converters = [
-            get_api_type_converter(connection, col.type) for col in schema.columns
+            get_api_type_converter(row_type_registry, col.type) for col in schema.columns
         ]
 
     def to_python_row(self, sql_row: list[FromResponseTypes]) -> tuple[SupportedPythonTypes, ...]:
@@ -219,8 +217,8 @@ class TypeConverter(Generic[PyType, ResponseType]):
 
     _column_type: ColumnTypeDefinition
 
-    def __init__(self, connection: Connection, column_type: ColumnTypeDefinition):
-        self._connection = connection
+    def __init__(self, row_type_registry: RowTypeRegistry, column_type: ColumnTypeDefinition):
+        self._row_type_registry = row_type_registry
         self._column_type = column_type
 
     def to_python_value(self, response_value: ResponseType | None) -> PyType | None:
@@ -266,7 +264,7 @@ class TypeConverter(Generic[PyType, ResponseType]):
 
 
 def get_api_type_converter(
-    connection: Connection, column_type: ColumnTypeDefinition
+    row_type_registry: RowTypeRegistry, column_type: ColumnTypeDefinition
 ) -> TypeConverter:
     """Return the appropriate TypeConverter for a given from-Statement-JSON type description."""
     # Find the appropriate converter class mapped from the Flink type name
@@ -275,7 +273,7 @@ def get_api_type_converter(
         # Another type mapping needed!
         raise NotImplementedError(f"TypeConverter for {column_type.type_name} is not implemented.")
 
-    return cls(connection, column_type)
+    return cls(row_type_registry, column_type)
 
 
 class StringConverter(TypeConverter[str, str]):
@@ -698,7 +696,7 @@ class TimestampConverter(TypeConverter[datetime, str]):
 
     PRIMARY_FLINK_TYPE_NAME = "TIMESTAMP"
 
-    def __init__(self, connection: Connection, column_type: ColumnTypeDefinition):
+    def __init__(self, row_type_registry: RowTypeRegistry, column_type: ColumnTypeDefinition):
         # Prevent confusion from possible aliases (test suite). Statement schema
         # JSON spells these out canonically.
         if column_type.type_name not in (
@@ -709,7 +707,7 @@ class TimestampConverter(TypeConverter[datetime, str]):
                 f"TimestampConverter can only be used with TIMESTAMP_WITHOUT_TIME_ZONE or"
                 f" TIMESTAMP_WITH_LOCAL_TIME_ZONE types, got {column_type.type_name}"
             )
-        super().__init__(connection, column_type)
+        super().__init__(row_type_registry, column_type)
 
     @classmethod
     def to_statement_string(cls, python_value: datetime) -> str:
@@ -855,13 +853,13 @@ class YearMonthIntervalConverter(TypeConverter[YearMonthInterval, str]):
 
     PRIMARY_FLINK_TYPE_NAME = "INTERVAL_YEAR_MONTH"
 
-    def __init__(self, connection: Connection, column_type: ColumnTypeDefinition):
+    def __init__(self, row_type_registry: RowTypeRegistry, column_type: ColumnTypeDefinition):
         if column_type.type_name != "INTERVAL_YEAR_MONTH":
             raise InterfaceError(
                 f"YearMonthIntervalConverter can only be used with INTERVAL_YEAR_MONTH types, "
                 f"got {column_type.type_name}"
             )
-        super().__init__(connection, column_type)
+        super().__init__(row_type_registry, column_type)
 
     def to_python_value(self, response_value: str | None) -> YearMonthInterval | None:
         """Expect string-encoded interval or None from the response value,
@@ -1011,7 +1009,7 @@ class ArrayConverter(TypeConverter[list, list]):
     _element_converter: TypeConverter
     """Type converter for array element type."""
 
-    def __init__(self, connection: Connection, column_type: ColumnTypeDefinition):
+    def __init__(self, row_type_registry: RowTypeRegistry, column_type: ColumnTypeDefinition):
         if column_type.type_name != "ARRAY":
             raise InterfaceError(
                 f"ArrayConverter can only be used with ARRAY types, got {column_type.type_name}"
@@ -1031,9 +1029,9 @@ class ArrayConverter(TypeConverter[list, list]):
                 " implemented."
             )
 
-        self._element_converter = element_converter_cls(connection, element_type_def)
+        self._element_converter = element_converter_cls(row_type_registry, element_type_def)
 
-        super().__init__(connection, column_type)
+        super().__init__(row_type_registry, column_type)
 
     def to_python_value(self, response_value: list | None) -> list | None:
         """Expect list or None from the response value, return as list or raise ValueError."""
@@ -1101,7 +1099,7 @@ class MapConverter(TypeConverter[dict, list]):
     value_converter: TypeConverter
     """Type converter for map value type."""
 
-    def __init__(self, connection: Connection, column_type: ColumnTypeDefinition):
+    def __init__(self, row_type_registry: RowTypeRegistry, column_type: ColumnTypeDefinition):
         if column_type.type_name != "MAP":
             raise InterfaceError(
                 f"MapConverter can only be used with MAP types, got {column_type.type_name}"
@@ -1126,16 +1124,16 @@ class MapConverter(TypeConverter[dict, list]):
                 f"Conversion for map key of type {key_type_def.type_name} is not implemented."
             )
 
-        self.key_converter = key_converter_cls(connection, key_type_def)
+        self.key_converter = key_converter_cls(row_type_registry, key_type_def)
 
         value_converter_cls = _flink_type_name_to_converter_map.get(value_type_def.type_name)
         if not value_converter_cls:
             raise TypeError(
                 f"Conversion for map value of type {value_type_def.type_name} is not implemented."
             )
-        self.value_converter = value_converter_cls(connection, value_type_def)
+        self.value_converter = value_converter_cls(row_type_registry, value_type_def)
 
-        super().__init__(connection, column_type)
+        super().__init__(row_type_registry, column_type)
 
     def to_python_value(self, response_value: list | None) -> dict | None:
         """Expect dict or None from the response value, return as dict or raise ValueError."""
@@ -1226,7 +1224,7 @@ class MultisetConverter(TypeConverter[Counter, list]):
     int_converter: IntegerConverter
     """Integer converter for the counts portion of the multiset."""
 
-    def __init__(self, connection: Connection, column_type: ColumnTypeDefinition):
+    def __init__(self, row_type_registry: RowTypeRegistry, column_type: ColumnTypeDefinition):
         if column_type.type_name != "MULTISET":
             raise InterfaceError(
                 f"MultisetConverter can only be used with MULTISET types, got {column_type.type_name}"  # noqa: E501
@@ -1245,14 +1243,14 @@ class MultisetConverter(TypeConverter[Counter, list]):
                 f"Conversion for multiset element of type {element_type_def.type_name} is not implemented."  # noqa: E501
             )
 
-        self.element_converter = element_converter_cls(connection, element_type_def)
+        self.element_converter = element_converter_cls(row_type_registry, element_type_def)
 
         # Always use IntegerConverter for the corresponding counts.
         self.int_converter = IntegerConverter(
-            connection, ColumnTypeDefinition(type="INTEGER", nullable=False)
+            row_type_registry, ColumnTypeDefinition(type="INTEGER", nullable=False)
         )
 
-        super().__init__(connection, column_type)
+        super().__init__(row_type_registry, column_type)
 
     def to_python_value(self, response_value: list | None) -> Counter | None:
         """Expect list of [element, count] pairs or None from the response value,
@@ -1304,18 +1302,99 @@ RowPythonTypes = tuple | IsDataclass
 either tuple (including namedtuple() and typing.NamedTuple) or @dataclass instances."""
 
 
+class RowTypeRegistry:
+    """Registry for namedtuple, NamedTuple or @dataclass classes used for deserializing
+    ROW values from query results.
+
+    Users can register their own classes to be used for specific
+    field structures via `connection.register_row_type()`. Then any query results
+    returning ROW values with matching field names will be deserialized
+    into instances of the user-registered class.
+
+    Otherwise, if no user-registered class matches the field names, a new
+    namedtuple class will be created and cached for future use.
+    """
+
+    _cache: dict[tuple[str, ...], type[RowPythonTypes]]
+
+    def __init__(self):
+        # Key: tuple of field names (strings)
+        # Value: The specific class object (type)
+        self._cache = {}
+
+    def get_row_class(self, field_names: list[str] | tuple[str, ...]) -> type[RowPythonTypes]:
+        """
+        Returns the cached user-provided class for handling ROWs with the given field names.
+        If none found, creates a namedtuple class (and caches it).
+
+        field_names: A sequence of strings (e.g., ['name', 'age'])
+        """
+
+        if not isinstance(field_names, (list, tuple)):
+            raise TypeError(
+                f"field_names must be a list or tuple of strings, got {type(field_names)}"
+            )
+
+        for field in field_names:
+            if not isinstance(field, str):
+                raise TypeError(f"All field names must be strings, got a {type(field)}")
+
+        # Create a hashable key from the field names
+        key = tuple(field_names)
+
+        if key not in self._cache:
+            # Create a default class name, e.g., 'Row'
+            # rename=True handles Flink columns with chars invalid in Python
+            new_class = namedtuple("Row", field_names, rename=True)
+            logger.debug(
+                f"Created new namedtuple class for ROW with fields: {field_names}, "
+                f"resulting namedtuple fields: {new_class._fields}"
+            )  # pyright: ignore[reportAttributeAccessIssue]
+            self._cache[key] = new_class
+
+        return self._cache[key]
+
+    def register_row_type(self, user_type_for_row: type[RowPythonTypes]) -> None:
+        """
+        Registers a user-provided namedtuple, typing.NamedTuple, or @dataclass class by
+        the sequence of its field names for future use when deserializing ROW values.
+
+        Raises TypeError if the provided type is not a supported class type.
+        """
+
+        key: tuple[str, ...] | None = None
+
+        if isinstance(user_type_for_row, type):
+            # Check for duck-typed namedtuple or typing.NamedTuple: subclass of tuple + has _fields
+            if issubclass(user_type_for_row, tuple) and hasattr(user_type_for_row, "_fields"):
+                key = tuple(user_type_for_row._fields)  # pyright: ignore[reportAttributeAccessIssue]
+
+            # Only other supported type is an @dataclass
+            elif is_dataclass(user_type_for_row):
+                key = tuple(field.name for field in fields(user_type_for_row))
+
+        if key is None:
+            # User passed a non-supported type or an instance of something.
+            raise TypeError(
+                f"Expected a namedtuple, NamedTuple, or @dataclass type, got {user_type_for_row} instead"  # noqa: E501
+            )
+
+        # Update the cache to prefer the user's class for this structure
+        self._cache[key] = user_type_for_row
+
+
 class RowConverter(TypeConverter[RowPythonTypes, list]):
     """Convert Flink ROW type to/from Python tuple, namedtuple, or @dataclass instances.
 
     When converting from Flink ROW type, a namedtuple or @dataclass instance is returned,
     with field names corresponding to the ROW's field names. The class to use
-    is cached globally based on the field names, so that multiple
+    is cached in that registry based on the field names, so that multiple
     ROWs with the same field names share the same registered class (even across
-    multiple RowConverter instances / separate queries or cursors).
+    multiple RowConverter instances / separate queries or cursors of one connection).
 
-    The class to use for a given set of field names is obtained from the connection's
-    row class registry, which will create a new collections.namedtuple class
-    as needed.
+    The class to use for a given set of field names is obtained from the `RowTypeRegistry` the
+    converter was built with (a connection's, in practice), which will create a new
+    collections.namedtuple class as needed.
 
     When interpolating python tuples, namedtuples, or dataclasses into statements strings,
     the values are converted positionally field by field, and the resulting string is
@@ -1329,10 +1408,10 @@ class RowConverter(TypeConverter[RowPythonTypes, list]):
     _field_names: list[str]
     """List of field names in the row, in order."""
     _python_value_class: type[RowPythonTypes]
-    """The namedtuple or @dataclass class from the connection's row class registry
+    """The namedtuple or @dataclass class from the row type registry
        corresponding to this row type's field names."""
 
-    def __init__(self, connection: Connection, column_type: ColumnTypeDefinition):
+    def __init__(self, row_type_registry: RowTypeRegistry, column_type: ColumnTypeDefinition):
         if column_type.type_name != "ROW":
             raise InterfaceError(
                 f"RowConverter can only be used with ROW types, got {column_type.type_name}"
@@ -1361,13 +1440,13 @@ class RowConverter(TypeConverter[RowPythonTypes, list]):
                     f"{field_type_def.type_name} is not implemented."
                 )
 
-            field_converter = field_converter_cls(connection, field_type_def)
+            field_converter = field_converter_cls(row_type_registry, field_type_def)
             self._field_converters.append(field_converter)
 
         # Get or create the class for this row type's field names.
-        self._python_value_class = connection._row_type_registry.get_row_class(self._field_names)
+        self._python_value_class = row_type_registry.get_row_class(self._field_names)
 
-        super().__init__(connection, column_type)
+        super().__init__(row_type_registry, column_type)
 
     def to_python_value(self, response_value: list | None) -> RowPythonTypes | None:
         """Expect list or None from the response value, return as registered class (or namedtuple)
