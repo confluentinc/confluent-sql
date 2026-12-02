@@ -2090,11 +2090,11 @@ class TestStopStatement:
         cursor's tracked statement to whatever terminal Statement the connection returns -- not
         only STOPPED, but also COMPLETED when a bounded query finished before the stop landed."""
         running = Statement.from_response(
-            mock_connection_cursor._connection,
+            mock_connection_cursor._connection._row_type_registry,
             statement_response_factory(name="stmt-1", phase="RUNNING"),
         )
         terminal = Statement.from_response(
-            mock_connection_cursor._connection,
+            mock_connection_cursor._connection._row_type_registry,
             statement_response_factory(name="stmt-1", phase=returned_phase, stopped=True),
         )
         mock_connection_cursor._statement = running

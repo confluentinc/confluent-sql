@@ -796,7 +796,7 @@ class Cursor:
         logger.info(f"Checking statement '{self._statement.name}' status...")
 
         response = self._connection._get_statement(self._statement.name, ctx=ctx)
-        self._statement = Statement.from_response(self._connection, response)
+        self._statement = Statement.from_response(self._connection._row_type_registry, response)
 
         self._raise_if_statement_is_broken()
 
@@ -939,7 +939,7 @@ class Cursor:
             properties,
             compute_pool_id=compute_pool_id,
         )
-        return Statement.from_response(self._connection, response)
+        return Statement.from_response(self._connection._row_type_registry, response)
 
     def _interpolate_parameters(
         self,

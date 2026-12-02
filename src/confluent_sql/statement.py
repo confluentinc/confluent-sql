@@ -4,7 +4,6 @@ import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING
 
 from .exceptions import InterfaceError, OperationalError
 from .execution_mode import ExecutionMode
@@ -13,13 +12,11 @@ from .types import (
     ColumnTypeDefinition,
     FromResponseTypes,
     PropertiesDict,
+    RowTypeRegistry,
     StatementTypeConverter,
     StrAnyDict,
 )
 from .utils import ExtensibleEnum
-
-if TYPE_CHECKING:
-    from .connection import Connection
 
 logger = logging.getLogger(__name__)
 
@@ -261,8 +258,9 @@ class Statement:
     # SQL kinds that represent impure DDL (produce no result set but will remain in RUNNING phase)
     _IMPURE_DDL_KINDS = frozenset({"CREATE_TABLE_AS"})
 
-    # From the cursor that created this statement ...
-    connection: Connection
+    # From the connection that produced this statement ...
+    row_type_registry: RowTypeRegistry
+    """Where ROW-typed result columns find (or create) their Python row classes."""
 
     # From the API response fields ...
     statement_id: str
@@ -583,12 +581,12 @@ class Statement:
             raise InterfaceError("Cannot get type converter for statement with no schema.")
 
         if self._type_converter is None:
-            self._type_converter = StatementTypeConverter(self.connection, self.schema)
+            self._type_converter = StatementTypeConverter(self.row_type_registry, self.schema)
 
         return self._type_converter
 
     @classmethod
-    def from_response(cls, connection: Connection, response: StrAnyDict) -> Statement:
+    def from_response(cls, row_type_registry: RowTypeRegistry, response: StrAnyDict) -> Statement:
         """Create a Statement object from the JSON response returned by the statements API."""
         try:
             # Mandatory fields
@@ -625,7 +623,7 @@ class Statement:
         except KeyError as e:
             raise OperationalError(f"Error parsing statement response, missing {e}.") from e
 
-        return cls(connection, statement_id, name, spec, status, metadata, traits, phase)
+        return cls(row_type_registry, statement_id, name, spec, status, metadata, traits, phase)
 
     def _possible_traits(self) -> Traits:
         """Raise InterfaceError if traits are not available, else return them."""

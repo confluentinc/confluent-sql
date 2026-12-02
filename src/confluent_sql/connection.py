@@ -10,10 +10,9 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections import namedtuple
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal
 from urllib.parse import quote
@@ -62,7 +61,7 @@ from .statement_properties import (
 )
 from .tableflow import TableflowApi
 from .transport import ConnectionTransport, flink_endpoint_for, resolve_flink_endpoint
-from .types import PropertiesDict, RowPythonTypes
+from .types import PropertiesDict, RowPythonTypes, RowTypeRegistry
 from .utils import DEFAULT_USER_AGENT
 from .utils import next_page_token as parse_next_page_token
 
@@ -938,7 +937,7 @@ class Connection:
             properties={Property.DRY_RUN: "true"},
             compute_pool_id=compute_pool_id,
         )
-        statement = Statement.from_response(self, response)
+        statement = Statement.from_response(self._row_type_registry, response)
 
         if statement.is_failed:
             raise OperationalError(f"Dry-run failed: {statement.status.get('detail', '')}")
@@ -1156,7 +1155,9 @@ class Connection:
             response = self._transport.dataplane_request("/statements", params=parameters)
             resp_json = response.json()
             statements_json = resp_json.get("data", [])
-            statements.extend(Statement.from_response(self, s) for s in statements_json)
+            statements.extend(
+                Statement.from_response(self._row_type_registry, s) for s in statements_json
+            )
 
             # Check if there are more pages to fetch based on the presence of a 'next' link in the
             # response metadata. The 'next' value will be an entire URL, but we just need to extract
@@ -1215,7 +1216,7 @@ class Connection:
 
         logger.info(f"Getting statement '{statement_name}'")
         response_dict = self._get_statement(statement_name)
-        return Statement.from_response(self, response_dict)
+        return Statement.from_response(self._row_type_registry, response_dict)
 
     def delete_statement(self, statement: str | Statement) -> None:
         """
@@ -1342,7 +1343,9 @@ class Connection:
             error_prefix="Error stopping statement",
         )
 
-        pending_stopped_statement = Statement.from_response(self, response.json())
+        pending_stopped_statement = Statement.from_response(
+            self._row_type_registry, response.json()
+        )
 
         if wait_for_stopped:
             return self._wait_for_statement_stopped(pending_stopped_statement, timeout)
@@ -1386,7 +1389,9 @@ class Connection:
 
         def poll(ctx: Context) -> Statement | None:
             nonlocal statement
-            statement = Statement.from_response(self, self._get_statement(statement.name, ctx=ctx))
+            statement = Statement.from_response(
+                self._row_type_registry, self._get_statement(statement.name, ctx=ctx)
+            )
             raise_if_failed(statement)
             return statement if statement.phase.is_terminal else None
 
@@ -2195,84 +2200,3 @@ class Connection:
     def _get_next_page_token(self, next_url: str | None) -> str | None:
         """Extract the next page token from the next_url, if present; see `utils`."""
         return parse_next_page_token(next_url)
-
-
-class RowTypeRegistry:
-    """Registry for namedtuple, NamedTuple or @dataclass classes used for deserializing
-    ROW values from query results.
-
-    Users can register their own classes to be used for specific
-    field structures via `connection.register_row_type()`. Then any query results
-    returning ROW values with matching field names will be deserialized
-    into instances of the user-registered class.
-
-    Otherwise, if no user-registered class matches the field names, a new
-    namedtuple class will be created and cached for future use.
-    """
-
-    _cache: dict[tuple[str, ...], type[RowPythonTypes]]
-
-    def __init__(self):
-        # Key: tuple of field names (strings)
-        # Value: The specific class object (type)
-        self._cache = {}
-
-    def get_row_class(self, field_names: list[str] | tuple[str, ...]) -> type[RowPythonTypes]:
-        """
-        Returns the cached user-provided class for handling ROWs with the given field names.
-        If none found, creates a namedtuple class (and caches it).
-
-        field_names: A sequence of strings (e.g., ['name', 'age'])
-        """
-
-        if not isinstance(field_names, (list, tuple)):
-            raise TypeError(
-                f"field_names must be a list or tuple of strings, got {type(field_names)}"
-            )
-
-        for field in field_names:
-            if not isinstance(field, str):
-                raise TypeError(f"All field names must be strings, got a {type(field)}")
-
-        # Create a hashable key from the field names
-        key = tuple(field_names)
-
-        if key not in self._cache:
-            # Create a default class name, e.g., 'Row'
-            # rename=True handles Flink columns with chars invalid in Python
-            new_class = namedtuple("Row", field_names, rename=True)
-            logger.debug(
-                f"Created new namedtuple class for ROW with fields: {field_names}, "
-                f"resulting namedtuple fields: {new_class._fields}"
-            )  # pyright: ignore[reportAttributeAccessIssue]
-            self._cache[key] = new_class
-
-        return self._cache[key]
-
-    def register_row_type(self, user_type_for_row: type[RowPythonTypes]) -> None:
-        """
-        Registers a user-provided namedtuple, typing.NamedTuple, or @dataclass class by
-        the sequence of its field names for future use when deserializing ROW values.
-
-        Raises TypeError if the provided type is not a supported class type.
-        """
-
-        key: tuple[str, ...] | None = None
-
-        if isinstance(user_type_for_row, type):
-            # Check for duck-typed namedtuple or typing.NamedTuple: subclass of tuple + has _fields
-            if issubclass(user_type_for_row, tuple) and hasattr(user_type_for_row, "_fields"):
-                key = tuple(user_type_for_row._fields)  # pyright: ignore[reportAttributeAccessIssue]
-
-            # Only other supported type is an @dataclass
-            elif is_dataclass(user_type_for_row):
-                key = tuple(field.name for field in fields(user_type_for_row))
-
-        if key is None:
-            # User passed a non-supported type or an instance of something.
-            raise TypeError(
-                f"Expected a namedtuple, NamedTuple, or @dataclass type, got {user_type_for_row} instead"  # noqa: E501
-            )
-
-        # Update the cache to prefer the user's class for this structure
-        self._cache[key] = user_type_for_row

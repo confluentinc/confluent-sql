@@ -11,7 +11,6 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from confluent_sql.connection import Connection
 from confluent_sql.exceptions import DataError, InterfaceError, TypeMismatchError
 from confluent_sql.statement import ColumnTypeDefinition
 from confluent_sql.types import (
@@ -27,6 +26,7 @@ from confluent_sql.types import (
     NullResultConverter,
     RowColumn,
     RowConverter,
+    RowTypeRegistry,
     SqlNone,
     SqlNoneConverter,
     StringConverter,
@@ -214,10 +214,10 @@ class TestNullConverter:
     """Unit tests over NullConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> NullResultConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> NullResultConverter:
         """A fixture that returns a NullResultConverter for testing."""
         return NullResultConverter(
-            mock_connection, ColumnTypeDefinition(type="NULL", nullable=True)
+            row_type_registry, ColumnTypeDefinition(type="NULL", nullable=True)
         )
 
     def test_to_python_value(self, converter):
@@ -238,9 +238,9 @@ class TestNullConverter:
 class TestSqlNoneConverter:
     """Unit tests over SqlNoneConverter."""
 
-    def test_to_python_value_always_throws(self, mock_connection: Connection):
+    def test_to_python_value_always_throws(self, row_type_registry: RowTypeRegistry):
         converter = SqlNoneConverter(
-            mock_connection, ColumnTypeDefinition(type="INTEGER", nullable=True)
+            row_type_registry, ColumnTypeDefinition(type="INTEGER", nullable=True)
         )
         with pytest.raises(InterfaceError, match="cannot convert from response values to Python"):
             converter.to_python_value("12")  # type: ignore
@@ -259,18 +259,18 @@ class TestStringConverter:
     """Unit tests over StringConverter."""
 
     @pytest.mark.parametrize("value, expected", [("hello", "hello"), (None, None)])
-    def test_to_python_value(self, mock_connection: Connection, value, expected):
+    def test_to_python_value(self, row_type_registry: RowTypeRegistry, value, expected):
         converter = StringConverter(
-            mock_connection, ColumnTypeDefinition(type="STRING", nullable=False)
+            row_type_registry, ColumnTypeDefinition(type="STRING", nullable=False)
         )
         assert converter.to_python_value(value) == expected
 
     def test_to_python_value_invalid_type(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
     ):
         converter = StringConverter(
-            mock_connection, ColumnTypeDefinition(type="STRING", nullable=False)
+            row_type_registry, ColumnTypeDefinition(type="STRING", nullable=False)
         )
         with ensure_raises_typemismatch("str"):
             converter.to_python_value(123)  # type: ignore
@@ -325,10 +325,10 @@ class TestVarBinaryConverter:
     """Unit tests over VarBinaryConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> VarBinaryConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> VarBinaryConverter:
         """A fixture that returns a VarBinaryConverter for testing."""
         return VarBinaryConverter(
-            mock_connection, ColumnTypeDefinition(type="VARBINARY", nullable=True)
+            row_type_registry, ColumnTypeDefinition(type="VARBINARY", nullable=True)
         )
 
     @pytest.mark.parametrize("value, expected", [("x'7f0203'", b"\x7f\x02\x03"), (None, None)])
@@ -376,10 +376,10 @@ class TestIntegerConverter:
     """Unit tests over IntegerConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> IntegerConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> IntegerConverter:
         """A fixture that returns an IntegerConverter for testing."""
         return IntegerConverter(
-            mock_connection, ColumnTypeDefinition(type="INTEGER", nullable=False)
+            row_type_registry, ColumnTypeDefinition(type="INTEGER", nullable=False)
         )
 
     @pytest.mark.parametrize("value, expected", [("123", 123), (None, None)])
@@ -416,10 +416,10 @@ class TestDecimalConverter:
     """Unit tests over DecimalConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> DecimalConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> DecimalConverter:
         """A fixture that returns a DecimalConverter for testing."""
         return DecimalConverter(
-            mock_connection, ColumnTypeDefinition(type="DECIMAL", nullable=True)
+            row_type_registry, ColumnTypeDefinition(type="DECIMAL", nullable=True)
         )
 
     @pytest.mark.parametrize("value, expected", [("123.45", Decimal("123.45")), (None, None)])
@@ -475,9 +475,9 @@ class TestFloatConverter:
     """Unit tests over FloatConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> FloatConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> FloatConverter:
         """A fixture that returns a FloatConverter for testing."""
-        return FloatConverter(mock_connection, ColumnTypeDefinition(type="FLOAT", nullable=True))
+        return FloatConverter(row_type_registry, ColumnTypeDefinition(type="FLOAT", nullable=True))
 
     @pytest.mark.parametrize(
         "value, expected",
@@ -540,10 +540,10 @@ class TestBooleanConverter:
     """Unit tests over BooleanConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> BooleanConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> BooleanConverter:
         """A fixture that returns a BooleanConverter for testing."""
         return BooleanConverter(
-            mock_connection, ColumnTypeDefinition(type="BOOLEAN", nullable=False)
+            row_type_registry, ColumnTypeDefinition(type="BOOLEAN", nullable=False)
         )
 
     @pytest.mark.parametrize(
@@ -578,9 +578,9 @@ class TestDateConverter:
     """Unit tests over DateConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> DateConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> DateConverter:
         """A fixture that returns a DateConverter for testing."""
-        return DateConverter(mock_connection, ColumnTypeDefinition(type="DATE", nullable=False))
+        return DateConverter(row_type_registry, ColumnTypeDefinition(type="DATE", nullable=False))
 
     @pytest.mark.parametrize(
         "value, expected",
@@ -621,9 +621,9 @@ class TestTimeConverter:
     """Unit tests over TimeConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> TimeConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> TimeConverter:
         """A fixture that returns a TimeConverter for testing."""
-        return TimeConverter(mock_connection, ColumnTypeDefinition(type="TIME", nullable=False))
+        return TimeConverter(row_type_registry, ColumnTypeDefinition(type="TIME", nullable=False))
 
     @pytest.mark.parametrize(
         "value, expected",
@@ -665,18 +665,18 @@ class TestTimestampConverter:
     """Unit tests over TimestampConverter."""
 
     @pytest.fixture
-    def ts_converter(self, mock_connection: Connection) -> TimestampConverter:
+    def ts_converter(self, row_type_registry: RowTypeRegistry) -> TimestampConverter:
         """A fixture that returns a timezone-ignorant TimestampConverter for testing."""
         return TimestampConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(type="TIMESTAMP_WITHOUT_TIME_ZONE", nullable=False),
         )
 
     @pytest.fixture
-    def lts_converter(self, mock_connection: Connection) -> TimestampConverter:
+    def lts_converter(self, row_type_registry: RowTypeRegistry) -> TimestampConverter:
         """A fixture that returns a timezone-aware TimestampConverter for testing."""
         return TimestampConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(type="TIMESTAMP_WITH_LOCAL_TIME_ZONE", nullable=False),
         )
 
@@ -688,13 +688,15 @@ class TestTimestampConverter:
         ],
     )
     def test_constructor_hates_alternative_type_names(
-        self, mock_connection: Connection, bad_name: str
+        self, row_type_registry: RowTypeRegistry, bad_name: str
     ):
         with pytest.raises(
             InterfaceError,
             match="TimestampConverter can only be used",
         ):
-            TimestampConverter(mock_connection, ColumnTypeDefinition(type=bad_name, nullable=False))
+            TimestampConverter(
+                row_type_registry, ColumnTypeDefinition(type=bad_name, nullable=False)
+            )
 
     @pytest.mark.parametrize(
         "str_value, expected",
@@ -808,19 +810,19 @@ class TestYearMonthIntervalConverter:
     """Unit tests over YearMonthIntervalConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> YearMonthIntervalConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> YearMonthIntervalConverter:
         """A fixture that returns a YearMonthIntervalConverter for testing."""
         return YearMonthIntervalConverter(
-            mock_connection, ColumnTypeDefinition(type="INTERVAL_YEAR_MONTH", nullable=True)
+            row_type_registry, ColumnTypeDefinition(type="INTERVAL_YEAR_MONTH", nullable=True)
         )
 
-    def test_constructor_hates_alternative_type_name(self, mock_connection: Connection):
+    def test_constructor_hates_alternative_type_name(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="YearMonthIntervalConverter can only be used",
         ):
             YearMonthIntervalConverter(
-                mock_connection, ColumnTypeDefinition(type="INTERVAL_YM", nullable=True)
+                row_type_registry, ColumnTypeDefinition(type="INTERVAL_YM", nullable=True)
             )
 
     @pytest.mark.parametrize(
@@ -866,10 +868,10 @@ class TestDaysIntervalConverter:
     """Unit tests over DaysIntervalConverter."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> DaysIntervalConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> DaysIntervalConverter:
         """A fixture that returns a DaysIntervalConverter for testing."""
         return DaysIntervalConverter(
-            mock_connection, ColumnTypeDefinition(type="INTERVAL_DAY_TIME", nullable=True)
+            row_type_registry, ColumnTypeDefinition(type="INTERVAL_DAY_TIME", nullable=True)
         )
 
     @pytest.mark.parametrize(
@@ -1016,7 +1018,7 @@ class TestGetDataTypeConverter:
         ],
     )
     def test_get_data_type_converter(
-        self, mock_connection: Connection, column_type_name, expected_converter_cls
+        self, row_type_registry: RowTypeRegistry, column_type_name, expected_converter_cls
     ):
         """Test that the correct TypeConverter is returned for given type descriptions."""
 
@@ -1027,12 +1029,12 @@ class TestGetDataTypeConverter:
         }
 
         column_type_definition = ColumnTypeDefinition.from_response(column_type_dict)
-        converter = get_api_type_converter(mock_connection, column_type_definition)
+        converter = get_api_type_converter(row_type_registry, column_type_definition)
         assert isinstance(converter, expected_converter_cls), (
             f"Expected {expected_converter_cls} given but got {type(converter)}"
         )
 
-    def test_get_data_type_converter_unsupported_type(self, mock_connection: Connection):
+    def test_get_data_type_converter_unsupported_type(self, row_type_registry: RowTypeRegistry):
         """Test that NotImplementedError is raised for unsupported types."""
 
         column_type_dict = {
@@ -1045,7 +1047,7 @@ class TestGetDataTypeConverter:
         with pytest.raises(
             NotImplementedError, match="TypeConverter for UNSUPPORTED_TYPE is not implemented."
         ):
-            get_api_type_converter(mock_connection, column_type_definition)
+            get_api_type_converter(row_type_registry, column_type_definition)
 
 
 @pytest.mark.typeconv
@@ -1113,27 +1115,27 @@ class TestConvertStatementParameters:
 class TestArrayConverter:
     """Unit tests over ArrayConverter."""
 
-    def test_constructor_hates_non_array_type(self, mock_connection: Connection):
+    def test_constructor_hates_non_array_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="ArrayConverter can only be used with ARRAY types, got INTEGER",
         ):
-            ArrayConverter(mock_connection, ColumnTypeDefinition(type="INTEGER", nullable=False))
+            ArrayConverter(row_type_registry, ColumnTypeDefinition(type="INTEGER", nullable=False))
 
-    def test_constructor_hates_missing_element_type(self, mock_connection: Connection):
+    def test_constructor_hates_missing_element_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="ArrayConverter cannot determine element type from column type definition",
         ):
-            ArrayConverter(mock_connection, ColumnTypeDefinition(type="ARRAY", nullable=False))
+            ArrayConverter(row_type_registry, ColumnTypeDefinition(type="ARRAY", nullable=False))
 
-    def test_constructor_hates_unsupported_element_type(self, mock_connection: Connection):
+    def test_constructor_hates_unsupported_element_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             TypeError,
             match="Conversion for array element of type UNKNOWN is not implemented.",
         ):
             ArrayConverter(
-                mock_connection,
+                row_type_registry,
                 ColumnTypeDefinition(
                     type="ARRAY",
                     nullable=False,
@@ -1142,10 +1144,10 @@ class TestArrayConverter:
             )
 
     @pytest.fixture
-    def int_array_converter(self, mock_connection: Connection) -> ArrayConverter:
+    def int_array_converter(self, row_type_registry: RowTypeRegistry) -> ArrayConverter:
         """A fixture that returns an ArrayConverter for INTEGER arrays."""
         return ArrayConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(
                 type="ARRAY",
                 nullable=True,
@@ -1253,10 +1255,10 @@ class TestArrayConverter:
         ],
     )
     def test_nested_array_converter_to_python_value(
-        self, mock_connection: Connection, from_json_payload, expected
+        self, row_type_registry: RowTypeRegistry, from_json_payload, expected
     ):
         nested_array_converter = ArrayConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(
                 type="ARRAY",
                 nullable=True,
@@ -1275,20 +1277,20 @@ class TestArrayConverter:
 class TestMapConverter:
     """Unit tests over MapConverter."""
 
-    def test_constructor_hates_non_map_type(self, mock_connection: Connection):
+    def test_constructor_hates_non_map_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="MapConverter can only be used with MAP types, got INTEGER",
         ):
-            MapConverter(mock_connection, ColumnTypeDefinition(type="INTEGER", nullable=False))
+            MapConverter(row_type_registry, ColumnTypeDefinition(type="INTEGER", nullable=False))
 
-    def test_constructor_hates_missing_key_type(self, mock_connection: Connection):
+    def test_constructor_hates_missing_key_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="MapConverter cannot determine key type from column type definition",
         ):
             MapConverter(
-                mock_connection,
+                row_type_registry,
                 ColumnTypeDefinition(
                     type="MAP",
                     nullable=False,
@@ -1296,13 +1298,13 @@ class TestMapConverter:
                 ),
             )
 
-    def test_constructor_hates_missing_value_type(self, mock_connection: Connection):
+    def test_constructor_hates_missing_value_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="MapConverter cannot determine value type from column type definition",
         ):
             MapConverter(
-                mock_connection,
+                row_type_registry,
                 ColumnTypeDefinition(
                     type="MAP",
                     nullable=False,
@@ -1310,13 +1312,13 @@ class TestMapConverter:
                 ),
             )
 
-    def test_constructor_hates_unsupported_key_type(self, mock_connection: Connection):
+    def test_constructor_hates_unsupported_key_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             TypeError,
             match="Conversion for map key of type UNKNOWN is not implemented.",
         ):
             MapConverter(
-                mock_connection,
+                row_type_registry,
                 ColumnTypeDefinition(
                     type="MAP",
                     nullable=False,
@@ -1325,13 +1327,13 @@ class TestMapConverter:
                 ),
             )
 
-    def test_constructor_hates_unsupported_value_type(self, mock_connection: Connection):
+    def test_constructor_hates_unsupported_value_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             TypeError,
             match="Conversion for map value of type UNKNOWN is not implemented.",
         ):
             MapConverter(
-                mock_connection,
+                row_type_registry,
                 ColumnTypeDefinition(
                     type="MAP",
                     nullable=False,
@@ -1341,10 +1343,10 @@ class TestMapConverter:
             )
 
     @pytest.fixture
-    def str_int_converter(self, mock_connection: Connection) -> MapConverter:
+    def str_int_converter(self, row_type_registry: RowTypeRegistry) -> MapConverter:
         """A fixture that returns a MapConverter for STRING -> INTEGER maps."""
         return MapConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(
                 type="MAP",
                 nullable=False,
@@ -1398,7 +1400,7 @@ class TestMapConverter:
     )
     def test_to_python_value_simple(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         key_type_name,
         value_type_name,
         from_json_payload,
@@ -1406,7 +1408,7 @@ class TestMapConverter:
     ):
         """Test decoding maps with simple value types"""
         converter = MapConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(
                 type="MAP",
                 nullable=True,
@@ -1467,7 +1469,7 @@ class TestMapConverter:
     )
     def test_python_value_nested_value(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         key_type_name,
         value_column_type_definition,
         from_json_payload,
@@ -1475,7 +1477,7 @@ class TestMapConverter:
     ):
         """Test decoding maps with complex value types"""
         converter = MapConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(
                 type="MAP",
                 nullable=True,
@@ -1531,29 +1533,31 @@ class TestMapConverter:
 class TestMultisetConverter:
     """Unit tests over MultisetConverter."""
 
-    def test_constructor_hates_non_multiset_type(self, mock_connection: Connection):
+    def test_constructor_hates_non_multiset_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="MultisetConverter can only be used with MULTISET types, got INTEGER",
         ):
-            MultisetConverter(mock_connection, ColumnTypeDefinition(type="INTEGER", nullable=False))
+            MultisetConverter(
+                row_type_registry, ColumnTypeDefinition(type="INTEGER", nullable=False)
+            )
 
-    def test_constructor_hates_missing_element_type(self, mock_connection: Connection):
+    def test_constructor_hates_missing_element_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="MultisetConverter cannot determine element type from column type definition",
         ):
             MultisetConverter(
-                mock_connection, ColumnTypeDefinition(type="MULTISET", nullable=False)
+                row_type_registry, ColumnTypeDefinition(type="MULTISET", nullable=False)
             )
 
-    def test_constructor_hates_unsupported_element_type(self, mock_connection: Connection):
+    def test_constructor_hates_unsupported_element_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             TypeError,
             match="Conversion for multiset element of type UNKNOWN is not implemented.",
         ):
             MultisetConverter(
-                mock_connection,
+                row_type_registry,
                 ColumnTypeDefinition(
                     type="MULTISET",
                     nullable=False,
@@ -1569,10 +1573,10 @@ class TestMultisetConverter:
         ],
     )
     def test_constructor_accepts_supported_element_type(
-        self, mock_connection: Connection, element_type: ColumnTypeDefinition
+        self, row_type_registry: RowTypeRegistry, element_type: ColumnTypeDefinition
     ):
         MultisetConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(
                 type="MULTISET",
                 nullable=False,
@@ -1581,10 +1585,10 @@ class TestMultisetConverter:
         )
 
     @pytest.fixture
-    def integer_multiset_converter(self, mock_connection: Connection) -> MultisetConverter:
+    def integer_multiset_converter(self, row_type_registry: RowTypeRegistry) -> MultisetConverter:
         """A fixture that returns a MultisetConverter for INTEGER multisets."""
         return MultisetConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(
                 type="MULTISET",
                 nullable=True,
@@ -1648,13 +1652,13 @@ class TestMultisetConverter:
     )
     def test_to_python_value(
         self,
-        mock_connection: Connection,
+        row_type_registry: RowTypeRegistry,
         key_flink_type: str,
         from_json_payload: list,
         expected: Counter,
     ):
         multiset_converter = MultisetConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(
                 type="MULTISET",
                 nullable=True,
@@ -1677,9 +1681,9 @@ class TestVariantConverter:
     """Unit tests over VariantConverter's decoding of the VARIANT payload tree."""
 
     @pytest.fixture
-    def converter(self, mock_connection: Connection) -> VariantConverter:
+    def converter(self, row_type_registry: RowTypeRegistry) -> VariantConverter:
         return VariantConverter(
-            mock_connection, ColumnTypeDefinition(type="VARIANT", nullable=True)
+            row_type_registry, ColumnTypeDefinition(type="VARIANT", nullable=True)
         )
 
     @pytest.mark.parametrize(
@@ -1854,30 +1858,69 @@ class TestVariantConverter:
 
 
 @pytest.mark.typeconv
+class TestRowConverterRegistry:
+    """A RowConverter takes its row class from the registry it is handed -- no connection."""
+
+    def test_uses_user_registered_class_from_given_registry(
+        self, row_type_registry: RowTypeRegistry
+    ):
+        class Point(NamedTuple):
+            x: int
+            y: int
+
+        integer = ColumnTypeDefinition(type="INTEGER", nullable=False)
+        row_type_registry.register_row_type(Point)
+        converter = RowConverter(
+            row_type_registry,
+            ColumnTypeDefinition(
+                type="ROW",
+                nullable=False,
+                fields=[
+                    RowColumn(name="x", field_type=integer),
+                    RowColumn(name="y", field_type=integer),
+                ],
+            ),
+        )
+
+        assert converter.to_python_value(["1", "2"]) == Point(1, 2)
+        assert isinstance(converter.to_python_value(["1", "2"]), Point)
+
+    def test_registries_are_independent(self):
+        class Point(NamedTuple):
+            x: int
+
+        registered, other = RowTypeRegistry(), RowTypeRegistry()
+        registered.register_row_type(Point)
+
+        assert registered.get_row_class(["x"]) is Point
+        assert other.get_row_class(["x"]) is not Point
+
+
+@pytest.mark.typeconv
 class TestRowConverter:
     """Unit tests over RowConverter."""
 
-    def test_constructor_hates_non_row_type(self, mock_connection: Connection):
+    def test_constructor_hates_non_row_type(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="RowConverter can only be used with ROW types, got INTEGER",
         ):
-            RowConverter(mock_connection, ColumnTypeDefinition(type="INTEGER", nullable=False))
+            RowConverter(row_type_registry, ColumnTypeDefinition(type="INTEGER", nullable=False))
 
-    def test_constructor_hates_missing_field_types(self, mock_connection: Connection):
+    def test_constructor_hates_missing_field_types(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="RowConverter requires column type definition with fields",
         ):
-            RowConverter(mock_connection, ColumnTypeDefinition(type="ROW", nullable=False))
+            RowConverter(row_type_registry, ColumnTypeDefinition(type="ROW", nullable=False))
 
-    def test_constructor_hates_empty_field_types(self, mock_connection: Connection):
+    def test_constructor_hates_empty_field_types(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             InterfaceError,
             match="RowConverter cannot determine type for field 'empty_type'",
         ):
             RowConverter(
-                mock_connection,
+                row_type_registry,
                 ColumnTypeDefinition(
                     type="ROW",
                     nullable=False,
@@ -1887,13 +1930,13 @@ class TestRowConverter:
                 ),
             )
 
-    def test_constructor_hates_unknown_field_types(self, mock_connection: Connection):
+    def test_constructor_hates_unknown_field_types(self, row_type_registry: RowTypeRegistry):
         with pytest.raises(
             TypeError,
             match="Conversion for row field 'unknown_type' of type UNKNOWN is not implemented.",
         ):
             RowConverter(
-                mock_connection,
+                row_type_registry,
                 ColumnTypeDefinition(
                     type="ROW",
                     nullable=False,
@@ -1907,9 +1950,9 @@ class TestRowConverter:
             )
 
     @pytest.fixture
-    def str_int_row_converter(self, mock_connection: Connection) -> RowConverter:
+    def str_int_row_converter(self, row_type_registry: RowTypeRegistry) -> RowConverter:
         return RowConverter(
-            mock_connection,
+            row_type_registry,
             ColumnTypeDefinition(
                 type="ROW",
                 nullable=False,
