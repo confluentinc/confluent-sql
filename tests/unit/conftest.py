@@ -11,8 +11,8 @@ import httpx
 import pytest
 
 from confluent_sql import DEFAULT_TIMEOUTS, Connection, Cursor, oauth
-from confluent_sql.connection import RowTypeRegistry
 from confluent_sql.statement import ChangelogRow, Op, Statement
+from confluent_sql.types import RowTypeRegistry
 
 
 @pytest.fixture(autouse=True)
@@ -227,11 +227,18 @@ def statement_response_factory() -> StatementResponseFactory:
 
 
 @pytest.fixture()
+def row_type_registry() -> RowTypeRegistry:
+    """A fresh ROW-class registry, which is all a type converter or Statement needs of a
+    connection."""
+    return RowTypeRegistry()
+
+
+@pytest.fixture()
 def statement_factory(
-    mock_connection: Connection,
+    row_type_registry: RowTypeRegistry,
     statement_response_factory: StatementResponseFactory,
 ) -> Callable[..., Statement]:
-    """Returns a factory function that creates Statement instances from mock_connection,
+    """Returns a factory function that creates Statement instances over `row_type_registry`,
     using statement_response_factory to create the underlying JSON
     dictionaries.
     """
@@ -246,7 +253,7 @@ def statement_factory(
             A Statement instance.
         """
         statement_json = statement_response_factory(**kwargs)
-        return Statement.from_response(mock_connection, statement_json)
+        return Statement.from_response(row_type_registry, statement_json)
 
     return _factory
 
