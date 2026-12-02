@@ -15,6 +15,7 @@ what lets the Flink endpoint and the data-plane path be settled late in `Connect
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 import httpx
 
@@ -152,6 +153,12 @@ class ConnectionTransport:
         without exposing the client. Looked up on each use, not bound once, so it always names the
         live client's `request`."""
         return self.dataplane.request
+
+    def send_to_dataplane(self, *args: Any, **kwargs: Any) -> httpx.Response:
+        """`dataplane_request` as a stable callable: a long-lived collaborator (the statements
+        API) holds this, not `dataplane_request` itself, so each call still looks up the live
+        client's `request` instead of keeping the one that was current when it was built."""
+        return self.dataplane_request(*args, **kwargs)
 
     @property
     def controlplane_request(self) -> Requester:

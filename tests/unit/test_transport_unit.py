@@ -222,6 +222,18 @@ class TestRequestEntryPoints:
         dataplane.assert_not_called()
         assert result is controlplane.return_value
 
+    def test_send_to_dataplane_is_a_stable_callable_that_looks_up_the_live_client(self) -> None:
+        # What a long-lived collaborator holds: captured once, yet each call finds the live
+        # client's `request`.
+        transport = _transport()
+        send = transport.send_to_dataplane
+
+        with patch.object(transport.dataplane, "request") as patched:
+            result = send("/statements", method="POST", json={"a": 1})
+
+        patched.assert_called_once_with("/statements", method="POST", json={"a": 1})
+        assert result is patched.return_value
+
     def test_a_patch_made_after_construction_is_honored(self) -> None:
         # A bound-once attribute would keep calling whatever `request` was when it was captured.
         transport = _transport()

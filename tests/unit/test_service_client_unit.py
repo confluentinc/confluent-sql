@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -536,6 +537,25 @@ class TestApplyStatusPolicy:
     def test_a_mapped_status_raises_the_factorys_exception(self) -> None:
         with pytest.raises(_Mapped):
             apply_status_policy(self._response(404), {404: _Mapped}, "Error")
+
+    def test_a_mapped_exception_chains_the_http_status_error_as_its_cause(self) -> None:
+        """Like the standard translation, a mapped exception is raised `from` the underlying
+        `httpx.HTTPStatusError`, so a caller reading `__cause__` can still reach the response."""
+        with pytest.raises(_Mapped) as exc_info:
+            apply_status_policy(self._response(404), {404: _Mapped}, "Error")
+
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, httpx.HTTPStatusError)
+        assert cause.response.status_code == 404
+
+    def test_a_mapped_exception_without_a_raisable_response_is_still_raised(self) -> None:
+        """A stand-in response whose `raise_for_status` is a no-op yields no cause to chain."""
+        response = Mock(status_code=404)
+
+        with pytest.raises(_Mapped) as exc_info:
+            apply_status_policy(response, {404: _Mapped}, "Error")
+
+        assert exc_info.value.__cause__ is None
 
     def test_a_mapping_never_applies_to_a_success_status(self) -> None:
         apply_status_policy(self._response(200), {200: _Mapped}, "Error")
