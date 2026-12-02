@@ -10,8 +10,7 @@ Every HTTP request this driver makes goes through a `ServiceClient`
 `ConnectionTransport` (`transport.py`, `Connection._transport`):
 
 - `_transport.dataplane_request` — the Flink gateway (statements and results). `StatementsApi`
-  (`statements_api.py`) is the one caller, holding the stable `_transport.send_to_dataplane` so it
-  never captures a stale `request`; `Connection`'s statement methods delegate to it.
+  (`statements_api.py`) is the one caller, and `Connection`'s statement methods delegate to it.
 - `_transport.controlplane_request` — everything else: Tableflow, the CMK cluster lookup, the
   `/org/v2` organization lookup, Connect, Artifacts. One client and pool, built without
   credentials. Each request names

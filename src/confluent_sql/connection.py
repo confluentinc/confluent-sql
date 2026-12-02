@@ -1600,7 +1600,7 @@ class Connection:
         callable because it is a public mutable attribute, read at each submission."""
         if self._statements_api is None:
             self._statements_api = StatementsApi(
-                self._transport.send_to_dataplane,
+                self._transport.dataplane_request,
                 organization_id=self.organization_id,
                 environment_id=self.environment_id,
                 default_compute_pool_id=lambda: self.compute_pool_id,

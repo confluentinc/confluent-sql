@@ -195,8 +195,8 @@ class TestDataplane:
 
 class TestRequestEntryPoints:
     """`dataplane_request` / `controlplane_request` are what callers send through, so they never
-    reach through to a `ServiceClient`. Each is looked up on use, not bound once, so it always
-    names the live client's `request`."""
+    reach through to a `ServiceClient`. Each is a method that looks up the live client's `request`
+    on every call, so one that is held on to never goes stale."""
 
     def test_dataplane_request_sends_on_the_dataplane_client_only(self) -> None:
         transport = _transport()
@@ -222,27 +222,19 @@ class TestRequestEntryPoints:
         dataplane.assert_not_called()
         assert result is controlplane.return_value
 
-    def test_send_to_dataplane_is_a_stable_callable_that_looks_up_the_live_client(self) -> None:
-        # What a long-lived collaborator holds: captured once, yet each call finds the live
-        # client's `request`.
+    @pytest.mark.parametrize("plane", ["dataplane", "controlplane"])
+    def test_a_held_entry_point_still_finds_the_live_client(self, plane: str) -> None:
+        """A long-lived collaborator (the statements API) holds the entry point itself. Looking
+        up the client's `request` happens on each call, so a patch made after it was captured is
+        honored -- and nothing stale is kept."""
         transport = _transport()
-        send = transport.send_to_dataplane
+        held = getattr(transport, f"{plane}_request")  # captured once, before the patch
 
-        with patch.object(transport.dataplane, "request") as patched:
-            result = send("/statements", method="POST", json={"a": 1})
+        with patch.object(getattr(transport, plane), "request") as patched:
+            result = held("/x", method="POST")
 
-        patched.assert_called_once_with("/statements", method="POST", json={"a": 1})
+        patched.assert_called_once_with("/x", method="POST")
         assert result is patched.return_value
-
-    def test_a_patch_made_after_construction_is_honored(self) -> None:
-        # A bound-once attribute would keep calling whatever `request` was when it was captured.
-        transport = _transport()
-        transport.dataplane_request  # noqa: B018  (looked up once, before the patch)
-
-        with patch.object(transport.dataplane, "request") as patched:
-            transport.dataplane_request("/x")
-
-        patched.assert_called_once_with("/x")
 
 
 class TestFlinkEndpoint:

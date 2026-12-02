@@ -22,7 +22,7 @@ import httpx
 from .connect_options import Timeouts
 from .credentials import ConnectionCredentials
 from .exceptions import InterfaceError, InternalError
-from .service_client import Requester, ServiceClient
+from .service_client import ServiceClient
 
 DEFAULT_CONTROLPLANE_ENDPOINT = "https://api.confluent.cloud"
 """Control-plane host (Tableflow, Connect, Artifact, CMK) -- distinct from the Flink gateway. Also
@@ -146,27 +146,23 @@ class ConnectionTransport:
         return (self.dataplane, self.controlplane)
 
     # --- Sending
-    @property
-    def dataplane_request(self) -> Requester:
+    def dataplane_request(self, *args: Any, **kwargs: Any) -> httpx.Response:
         """Send a request to the Flink gateway. This, not `dataplane`, is what callers use: it
         carries the retry-from-method policy and error translation of `ServiceClient.request`
-        without exposing the client. Looked up on each use, not bound once, so it always names the
-        live client's `request`."""
-        return self.dataplane.request
+        without exposing the client; the arguments are `ServiceClient.request`'s, and it satisfies
+        `Requester`.
 
-    def send_to_dataplane(self, *args: Any, **kwargs: Any) -> httpx.Response:
-        """`dataplane_request` as a stable callable: a long-lived collaborator (the statements
-        API) holds this, not `dataplane_request` itself, so each call still looks up the live
-        client's `request` instead of keeping the one that was current when it was built."""
-        return self.dataplane_request(*args, **kwargs)
+        A method, not a property returning the client's bound `request`, so it is safe to hold on
+        to (the statements API does): each call looks up the live client's `request`, where a
+        captured bound method would keep calling whatever `request` was current at capture."""
+        return self.dataplane.request(*args, **kwargs)
 
-    @property
-    def controlplane_request(self) -> Requester:
+    def controlplane_request(self, *args: Any, **kwargs: Any) -> httpx.Response:
         """Send a request to the control plane. The client carries no credential of its own, so
         pass the calling surface's as `auth=`; `Connection._controlplane_request` does that, along
-        with the closed check and the surface's logging rule. Looked up on each use, as
-        `dataplane_request` is."""
-        return self.controlplane.request
+        with the closed check and the surface's logging rule. Like `dataplane_request`, a method
+        that finds the live client's `request` on every call."""
+        return self.controlplane.request(*args, **kwargs)
 
     # --- Endpoint
     @property
