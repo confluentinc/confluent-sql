@@ -6,11 +6,13 @@ here only once the codebase actually follows it in more than one place.
 ## HTTP request routing: `ServiceClient`
 
 Every HTTP request this driver makes goes through a `ServiceClient`
-(`src/confluent_sql/service_client.py`), one per plane, held by `Connection`:
+(`src/confluent_sql/service_client.py`), one per plane, owned by the connection's
+`ConnectionTransport` (`transport.py`, `Connection._transport`):
 
-- `_dataplane` — the Flink gateway (statements and results).
-- `_controlplane` — everything else: Tableflow, the CMK cluster lookup, the `/org/v2` organization
-  lookup, Connect, Artifacts. One client and pool, built without credentials. Each request names
+- `_transport.dataplane_request` — the Flink gateway (statements and results).
+- `_transport.controlplane_request` — everything else: Tableflow, the CMK cluster lookup, the
+  `/org/v2` organization lookup, Connect, Artifacts. One client and pool, built without
+  credentials. Each request names
   the API it calls as a `ControlPlaneSurface` (`TABLEFLOW`, `CONNECT`, `ARTIFACTS`, `CMK`,
   `ORGANIZATION`) through `Connection._controlplane_request(surface, url, ...)`, which attaches
   that surface's credential (`ConnectionCredentials.for_surface`, in `credentials.py`, which owns the

@@ -18,6 +18,7 @@ from confluent_sql import (
 )
 from confluent_sql.connection import Connection, connect
 from confluent_sql.credentials import ControlPlaneSurface
+from tests.conftest import controlplane_httpx
 
 
 def _connect(**overrides: Any) -> Connection:
@@ -58,7 +59,7 @@ class TestControlplaneClient:
     def test_tableflow_pair_authenticates_controlplane(self, mocker) -> None:
         spy = mocker.patch("confluent_sql.connection.httpx.BasicAuth", wraps=httpx.BasicAuth)
         conn = _connect(tableflow_api_key="tk", tableflow_api_secret="ts")
-        client = conn._controlplane.httpx_client
+        client = controlplane_httpx(conn)
         assert str(client.base_url) == "https://api.confluent.cloud"
         spy.assert_called_with(username="tk", password="ts")
 
@@ -68,17 +69,17 @@ class TestControlplaneClient:
             tableflow_api_secret="ts",
             controlplane_endpoint="https://stag.example.com/",
         )
-        assert str(conn._controlplane.httpx_client.base_url) == "https://stag.example.com"
+        assert str(controlplane_httpx(conn).base_url) == "https://stag.example.com"
 
     def test_controlplane_client_cached(self) -> None:
         conn = _connect(tableflow_api_key="tk", tableflow_api_secret="ts")
-        assert conn._controlplane.httpx_client is conn._controlplane.httpx_client
+        assert controlplane_httpx(conn) is controlplane_httpx(conn)
 
     def test_closed_connection_raises(self) -> None:
         conn = _connect(tableflow_api_key="tk", tableflow_api_secret="ts")
         conn.close()
         with pytest.raises(InterfaceError, match="Connection is closed"):
-            _ = conn._controlplane.httpx_client
+            _ = controlplane_httpx(conn)
 
     def test_http_timeout_applied_to_controlplane_client(self) -> None:
         conn = _connect(
@@ -86,11 +87,11 @@ class TestControlplaneClient:
             tableflow_api_secret="ts",
             timeouts=Timeouts(httpx_request_timeout_secs=10.0),
         )
-        assert conn._controlplane.httpx_client.timeout.read == 10.0
+        assert controlplane_httpx(conn).timeout.read == 10.0
 
     def test_close_closes_created_controlplane_client(self) -> None:
         conn = _connect(tableflow_api_key="tk", tableflow_api_secret="ts")
-        client = conn._controlplane.httpx_client  # force creation
+        client = controlplane_httpx(conn)  # force creation
         conn.close()
         assert client.is_closed
 

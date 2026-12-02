@@ -16,6 +16,7 @@ from confluent_sql.connection import Connection
 from confluent_sql.exceptions import OperationalError, StatementNotFoundError
 from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.statement import Phase, Statement
+from tests.conftest import dataplane_httpx
 
 
 def _start_running_streaming_statement(connection, table_name, statement_name):
@@ -364,7 +365,7 @@ class TestRetryOnTransientResultFetchErrors:
 
             # Capture the real bound method before patching so the third call can still reach
             # Confluent Cloud for real.
-            real_request = connection._dataplane.httpx_client.request
+            real_request = dataplane_httpx(connection).request
             call_count = 0
 
             def flaky_then_real_request(*args, **kwargs):
@@ -375,7 +376,9 @@ class TestRetryOnTransientResultFetchErrors:
                 return real_request(*args, **kwargs)
 
             request_mock = mocker.patch.object(
-                connection._dataplane.httpx_client, "request", side_effect=flaky_then_real_request
+                dataplane_httpx(connection),
+                "request",
+                side_effect=flaky_then_real_request,
             )
 
             row = cursor.fetchone()
@@ -403,7 +406,7 @@ class TestPollToleratesRequestTimeouts:
         n_timeouts = 2
 
         # Capture the real bound method before patching so later calls still reach Confluent Cloud.
-        real_request = connection._dataplane.httpx_client.request
+        real_request = dataplane_httpx(connection).request
         timed_out = 0
 
         def timeout_status_polls_then_real_request(method, url, *args, **kwargs):
@@ -417,7 +420,7 @@ class TestPollToleratesRequestTimeouts:
             return real_request(method, url, *args, **kwargs)
 
         mocker.patch.object(
-            connection._dataplane.httpx_client,
+            dataplane_httpx(connection),
             "request",
             side_effect=timeout_status_polls_then_real_request,
         )

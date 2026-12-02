@@ -5,6 +5,7 @@ from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import TypeAlias
 
+import httpx
 import pytest
 
 from confluent_sql import DEFAULT_TIMEOUTS, Connection, Timeouts, connect
@@ -72,6 +73,29 @@ def pytest_collection_modifyitems(config, items):
 
 
 ConnectionFactory: TypeAlias = Callable[..., Connection]
+
+
+# The `Connection` -> `ConnectionTransport` -> `ServiceClient` -> httpx chain is spelled out here
+# and nowhere else in the suite: tests that patch what a connection sends, or inject a
+# mock-transport client for it to send on, go through these helpers.
+def dataplane_httpx(conn: Connection) -> httpx.Client:
+    """The connection's Flink gateway httpx client (built on first use, as in production)."""
+    return conn._transport.dataplane.httpx_client
+
+
+def controlplane_httpx(conn: Connection) -> httpx.Client:
+    """The connection's control-plane httpx client (built on first use)."""
+    return conn._transport.controlplane.httpx_client
+
+
+def install_dataplane_httpx(conn: Connection, client: httpx.Client) -> None:
+    """Make `client` (typically over an `httpx.MockTransport`) the Flink gateway client."""
+    conn._transport.dataplane._client = client
+
+
+def install_controlplane_httpx(conn: Connection, client: httpx.Client) -> None:
+    """Make `client` (typically over an `httpx.MockTransport`) the control-plane client."""
+    conn._transport.controlplane._client = client
 
 
 @pytest.fixture()

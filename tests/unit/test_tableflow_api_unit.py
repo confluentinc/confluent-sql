@@ -23,6 +23,7 @@ from confluent_sql.credentials import ControlPlaneSurface
 from confluent_sql.exceptions import RequestTimeoutError
 from confluent_sql.service_client import apply_status_policy
 from confluent_sql.tableflow import TableflowApi, TableflowTopic
+from tests.conftest import controlplane_httpx, install_controlplane_httpx
 
 
 def _connect(**overrides: Any) -> Connection:
@@ -116,7 +117,7 @@ class TestTableflowApiComposition:
         conn = _connect(tableflow_api_key="tk", tableflow_api_secret="ts")
         client = Mock()
         client.request = Mock(return_value=Mock(content=b"{}"))
-        conn._controlplane._client = client
+        install_controlplane_httpx(conn, client)
         conn.get_tableflow_api()._request(
             "/x", method="POST", json={"a": 1}, raise_for_status=False
         )
@@ -648,7 +649,7 @@ class TestWaitsCapRequestTimeouts:
         conn = _connect(
             database_kafka_cluster_id="lkc-1", tableflow_api_key="tk", tableflow_api_secret="ts"
         )
-        request_mock = mocker.patch.object(conn._controlplane.httpx_client, "request")
+        request_mock = mocker.patch.object(controlplane_httpx(conn), "request")
         request_mock.side_effect = list(responses)
         mocker.patch("time.sleep")
         return conn, request_mock

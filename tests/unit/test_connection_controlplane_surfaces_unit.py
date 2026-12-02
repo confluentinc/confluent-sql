@@ -18,6 +18,7 @@ import pytest
 from confluent_sql import InterfaceError, OperationalError, ProgrammingError, connect
 from confluent_sql.connection import Connection
 from confluent_sql.credentials import ControlPlaneSurface
+from tests.conftest import install_controlplane_httpx
 
 KEYS = {
     ControlPlaneSurface.TABLEFLOW: ("tk", "ts"),
@@ -63,8 +64,11 @@ def _record_requests(conn: Connection, *statuses: int) -> list[httpx.Request]:
         requests.append(request)
         return httpx.Response(pending.pop(0) if pending else 200, request=request, text=SECRET_BODY)
 
-    conn._controlplane._client = httpx.Client(
-        base_url=conn._controlplane_endpoint, transport=httpx.MockTransport(handler)
+    install_controlplane_httpx(
+        conn,
+        httpx.Client(
+            base_url=conn._transport.controlplane_endpoint, transport=httpx.MockTransport(handler)
+        ),
     )
     return requests
 
