@@ -13,6 +13,7 @@ from confluent_sql.auth import FlinkBearerAuth
 from confluent_sql.connection import Connection
 from confluent_sql.credentials import ControlPlaneSurface
 from confluent_sql.execution_mode import ExecutionMode
+from tests.conftest import install_dataplane_httpx
 
 
 def _byoidc_connect(**overrides) -> Connection:
@@ -150,13 +151,16 @@ class TestByoidcFlinkRequest:
         # Build base_url the way _build_dataplane_client() does rather than instantiating a real
         # client (with its own connection pool) just to read it back and then discard it unclosed.
         base_url = (
-            f"{conn._flink_endpoint}/sql/v1/organizations/{conn.organization_id}"
+            f"{conn._transport.flink_endpoint}/sql/v1/organizations/{conn.organization_id}"
             f"/environments/{conn.environment_id}"
         )
-        conn._dataplane._client = httpx.Client(
-            auth=conn._credentials.flink_auth,
-            base_url=base_url,
-            transport=httpx.MockTransport(handler),
+        install_dataplane_httpx(
+            conn,
+            httpx.Client(
+                auth=conn._credentials.flink_auth,
+                base_url=base_url,
+                transport=httpx.MockTransport(handler),
+            ),
         )
 
         try:

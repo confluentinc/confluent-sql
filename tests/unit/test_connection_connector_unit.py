@@ -11,6 +11,7 @@ import pytest
 from confluent_sql import InterfaceError, ProgrammingError
 from confluent_sql.connection import Connection, connect
 from confluent_sql.credentials import ControlPlaneSurface
+from tests.conftest import install_controlplane_httpx
 
 
 def _connect(**overrides: Any) -> Connection:
@@ -75,7 +76,7 @@ class TestConnectorApiComposition:
         conn = _connect(connect_api_key="ck", connect_api_secret="cs")
         client = Mock()
         client.request = Mock(return_value=Mock(content=b"{}"))
-        conn._controlplane._client = client
+        install_controlplane_httpx(conn, client)
         conn.get_connector_api()._request(
             "/x", method="POST", json={"a": 1}, raise_for_status=False
         )

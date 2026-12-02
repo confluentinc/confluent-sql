@@ -11,6 +11,7 @@ import pytest
 from confluent_sql import InterfaceError, ProgrammingError
 from confluent_sql.connection import Connection, connect
 from confluent_sql.credentials import ControlPlaneSurface
+from tests.conftest import install_controlplane_httpx
 
 
 def _connect(**overrides: Any) -> Connection:
@@ -136,7 +137,7 @@ class TestArtifactResponseLogging:
         conn = _connect()
         client = Mock()
         client.request.return_value = Mock(status_code=200, content=secret.encode())
-        conn._controlplane._client = client
+        install_controlplane_httpx(conn, client)
         with caplog.at_level("DEBUG", logger="confluent_sql"):
             conn.get_artifacts_api()._request("/artifact/v1/x", method=method)
         assert secret not in caplog.text

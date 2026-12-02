@@ -31,7 +31,7 @@ from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.service_client import ServiceClient
 from confluent_sql.statement import HIDDEN_LABEL, LABEL_PREFIX, Phase, Statement
 from confluent_sql.utils import DEFAULT_HTTP_TIMEOUT_SECS
-from tests.conftest import ConnectionFactory
+from tests.conftest import ConnectionFactory, controlplane_httpx, dataplane_httpx
 from tests.unit.conftest import MockConnectionFactory, StatementResponseFactory, as_dry_run
 
 
@@ -77,7 +77,7 @@ class TestHTTPStatusErrorHandling:
         _get_statement should raise StatementNotFoundError with the statement name.
         """
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
 
         # Create mock response with valid JSON error structure
@@ -112,7 +112,7 @@ class TestHTTPStatusErrorHandling:
         the exception message should include a "no more details" fallback.
         """
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
 
         # Create mock response that raises when .json() is called
@@ -177,7 +177,7 @@ class TestTimeoutsReachTheConnection:
 
         assert conn.timeouts is timeouts
         assert conn.http_timeout_secs == 3.0
-        assert conn._dataplane.httpx_client.timeout == httpx.Timeout(3.0)
+        assert dataplane_httpx(conn).timeout == httpx.Timeout(3.0)
 
     def test_connection_requires_timeouts(self):
         """Unlike `connect()`, `Connection()` takes no default: the caller supplies one."""
@@ -199,7 +199,7 @@ class TestConnectionDeleteStatementErrors:
     def test_delete_statement_not_found(self, invalid_credential_connection: Connection, mocker):
         """Test that deleting a non-existent statement raises the appropriate error."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.return_value = _http_error_response(404)
 
@@ -210,7 +210,7 @@ class TestConnectionDeleteStatementErrors:
         """Test that deleting a statement that raises an error other than 404
         raises OperationalError."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.return_value = _http_error_response(500)
 
@@ -223,7 +223,7 @@ class TestConnectionDeleteStatementErrors:
     ):
         """The server's own explanation reaches the caller, as with every other request error."""
         mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=_detailed_error_response(500, "compute pool exhausted"),
         )
@@ -236,7 +236,7 @@ class TestConnectionDeleteStatementErrors:
         self, invalid_credential_connection: Connection, mocker
     ):
         mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=_detailed_error_response(404, "no such statement"),
         )
@@ -289,7 +289,7 @@ class TestConnectionStopStatement:
         the real API the accepted-stop response flips spec.stopped to true while status.phase may
         still read RUNNING, so the caller's reliable signal is stop_requested, not the phase."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.return_value = _ok_response(
             statement_response_factory(name="stmt-1", phase="RUNNING", stopped=True)
@@ -318,7 +318,7 @@ class TestConnectionStopStatement:
         """wait_for_stopped=True polls get-statement until the phase settles to STOPPED."""
         mocker.patch("time.sleep")
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         # Per the real API, every response after the accepted stop carries spec.stopped=true; the
         # phase trails behind, transitioning STOPPING -> STOPPED asynchronously.
@@ -347,7 +347,7 @@ class TestConnectionStopStatement:
         the PATCH that starts the stop is outside the wait and is not."""
         mocker.patch("time.sleep")
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.side_effect = [
             _ok_response(statement_response_factory(name="stmt-1", phase="STOPPING", stopped=True)),
@@ -373,7 +373,7 @@ class TestConnectionStopStatement:
         remains (#236): the loop re-polls and still reaches STOPPED."""
         mocker.patch("time.sleep")
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.side_effect = [
             _ok_response(statement_response_factory(name="stmt-1", phase="STOPPING", stopped=True)),
@@ -397,7 +397,7 @@ class TestConnectionStopStatement:
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None] * 2))
         slow = RequestTimeoutError("error sending request: ReadTimeout: slow")
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.side_effect = [
             _ok_response(statement_response_factory(name="stmt-1", phase="STOPPING", stopped=True)),
@@ -421,7 +421,7 @@ class TestConnectionStopStatement:
         documented contract that any non-FAILED terminal phase is an acceptable outcome."""
         mocker.patch("time.sleep")
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.side_effect = [
             # PATCH (stop accepted while still RUNNING), then a poll that finds it COMPLETED.
@@ -445,7 +445,7 @@ class TestConnectionStopStatement:
         """If the PATCH response is already terminal, the blocking wait returns it directly,
         without an additional get-statement poll."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.return_value = _ok_response(
             statement_response_factory(name="stmt-1", phase="STOPPED", stopped=True)
@@ -468,7 +468,7 @@ class TestConnectionStopStatement:
     ):
         """stop_statement accepts either a statement name or a Statement object."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.return_value = _ok_response(
             statement_response_factory(name="stmt-1", phase="STOPPING", stopped=True)
@@ -496,7 +496,7 @@ class TestConnectionStopStatement:
     ):
         """A passed-in Statement already in a terminal phase returns unchanged with no API call."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         already_stopped = Statement.from_response(
             invalid_credential_connection,
@@ -518,7 +518,7 @@ class TestConnectionStopStatement:
     ):
         """A 404 from the PATCH surfaces as StatementNotFoundError naming the statement."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.return_value = _http_error_response(404)
 
@@ -531,7 +531,7 @@ class TestConnectionStopStatement:
     ):
         """A non-404 error from the PATCH surfaces as OperationalError carrying the status code."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.return_value = _http_error_response(500)
 
@@ -543,7 +543,7 @@ class TestConnectionStopStatement:
         self, invalid_credential_connection: Connection, mocker
     ):
         mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=_detailed_error_response(500, "compute pool exhausted"),
         )
@@ -556,7 +556,7 @@ class TestConnectionStopStatement:
         self, invalid_credential_connection: Connection, mocker
     ):
         mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=_detailed_error_response(404, "no such statement"),
         )
@@ -581,7 +581,7 @@ class TestConnectionStopStatement:
         statement that was already FAILED on the very first look, not one that failed *during* the
         wait (that case is covered separately by test_blocking_failed_raises below)."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.return_value = _ok_response(
             statement_response_factory(name="stmt-1", phase="FAILED", stopped=True)
@@ -603,7 +603,7 @@ class TestConnectionStopStatement:
         """If the statement never reaches STOPPED within the timeout, OperationalError is raised."""
         mocker.patch("time.sleep")
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.return_value = _ok_response(
             statement_response_factory(name="stmt-1", phase="STOPPING", stopped=True)
@@ -621,7 +621,7 @@ class TestConnectionStopStatement:
         """A statement that transitions to FAILED while waiting raises OperationalError."""
         mocker.patch("time.sleep")
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         request_mock.side_effect = [
             # PATCH (stop accepted), then a poll that finds it transitioned to FAILED.
@@ -937,12 +937,12 @@ class TestConnectChecks:
 
         mocker.stopall()  # the lookup is done; let the statement POST reach the httpx client.
         assert conn.organization_id == "org-99"
-        assert "/organizations/org-99/" in str(conn._dataplane.httpx_client.base_url)
+        assert "/organizations/org-99/" in str(dataplane_httpx(conn).base_url)
 
         statement_response = mocker.Mock()
         statement_response.json.return_value = {"name": "test-statement", "spec": {}}
         request_mock = mocker.patch.object(
-            conn._dataplane.httpx_client, "request", return_value=statement_response
+            dataplane_httpx(conn), "request", return_value=statement_response
         )
         conn._execute_statement("SELECT 1", ExecutionMode.SNAPSHOT)
         payload = request_mock.call_args.kwargs["json"]
@@ -965,7 +965,7 @@ class TestConnectChecks:
 
         assert conn.organization_id == "org-99"
         assert conn.organization_id == "org-99"
-        _ = conn._dataplane.httpx_client
+        _ = dataplane_httpx(conn)
         mock_lookup.assert_called_once()
 
     def test_ambiguous_organizations_raise_from_connect_and_close_the_connection(self, mocker):
@@ -1010,7 +1010,7 @@ class TestConnectChecks:
         )
 
         assert conn.organization_id == "org-explicit"
-        _ = conn._dataplane.httpx_client
+        _ = dataplane_httpx(conn)
         mock_lookup.assert_not_called()
 
     def test_requires_cloud_provider(self, connection_factory: ConnectionFactory):
@@ -1053,7 +1053,7 @@ class TestConnectChecks:
         )
 
         expected_base_url = "https://flink.us-east-1.aws.confluent.cloud/sql/v1/organizations/org-456/environments/env-123/"
-        assert str(conn._dataplane.httpx_client.base_url) == expected_base_url
+        assert str(dataplane_httpx(conn).base_url) == expected_base_url
 
     def test_requires_some_api_credentials(self, connection_factory: ConnectionFactory):
         """connect() with neither a global nor a Flink credential pair raises (#112)."""
@@ -1113,7 +1113,7 @@ class TestConnectChecks:
         expected_base_url = (
             "https://custom.example.com/sql/v1/organizations/org-456/environments/env-123/"
         )
-        assert str(conn._dataplane.httpx_client.base_url) == expected_base_url
+        assert str(dataplane_httpx(conn).base_url) == expected_base_url
 
     def test_endpoint_parameter_with_trailing_slash(self, connection_factory: ConnectionFactory):
         """Test that endpoint parameter with trailing slash is stripped correctly."""
@@ -1127,7 +1127,7 @@ class TestConnectChecks:
         )
 
         # Verify trailing slash was stripped and URL is clean (no double slashes)
-        base_url = str(conn._dataplane.httpx_client.base_url)
+        base_url = str(dataplane_httpx(conn).base_url)
         assert "custom.example.com" in base_url
         # Verify no double slashes before /sql (trailing slash should be stripped)
         assert "//sql" not in base_url
@@ -1148,7 +1148,7 @@ class TestConnectChecks:
         )
 
         # Verify URL is clean (same result as with trailing slash)
-        base_url = str(conn._dataplane.httpx_client.base_url)
+        base_url = str(dataplane_httpx(conn).base_url)
         assert "custom.example.com" in base_url
         # Verify no double slashes
         assert "//sql" not in base_url
@@ -1447,7 +1447,7 @@ class TestConnectionListStatements:
         mock_response.json.return_value = {"data": [statement1, statement2], "metadata": {}}
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1504,7 +1504,7 @@ class TestConnectionListStatements:
             return [mock_response_page1, mock_response_page2][len(captured_params) - 1]
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             side_effect=capture_request,
         )
@@ -1545,7 +1545,7 @@ class TestConnectionListStatements:
         mock_response.json.return_value = {"data": [], "metadata": {}}
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1575,7 +1575,7 @@ class TestConnectionListStatements:
         mock_response.json.return_value = {"data": [statement_response_factory()], "metadata": {}}
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1599,7 +1599,7 @@ class TestConnectionListStatements:
         mock_response.json.return_value = {"data": [statement_response_factory()], "metadata": {}}
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1622,7 +1622,7 @@ class TestConnectionListStatements:
         mock_response.json.return_value = {"data": [statement_response_factory()], "metadata": {}}
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1648,7 +1648,7 @@ class TestConnectionListStatements:
         }
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1677,7 +1677,7 @@ class TestConnectionListStatements:
         }
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1704,7 +1704,7 @@ class TestConnectionListStatements:
         }
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1742,7 +1742,7 @@ class TestConnectionListStatements:
         }
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1775,7 +1775,7 @@ class TestConnectionListStatements:
         }
 
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -1878,7 +1878,7 @@ class TestGetStatement:
         """Test that getting a non-existent statement raises StatementNotFoundError."""
         # Mock _request to raise HTTPStatusError with 404
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         response_mock = Mock()
         response_mock.status_code = 404
@@ -1908,7 +1908,7 @@ class TestGetStatement:
         """Test that non-404 errors remain as OperationalError."""
         # Mock _request to raise HTTPStatusError with 500
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client, "request"
+            dataplane_httpx(invalid_credential_connection), "request"
         )
         response_mock = Mock()
         response_mock.status_code = 500
@@ -1973,7 +1973,7 @@ class TestConnectionRetriesIdempotentGets:
             "metadata": {},
         }
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             side_effect=[httpx.ReadError("reset"), mock_response],
         )
@@ -1993,7 +1993,7 @@ class TestConnectionRetriesIdempotentGets:
         mock_response = Mock()
         mock_response.json.return_value = statement_response_factory(name="stmt-1")
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             side_effect=[httpx.ReadError("reset"), mock_response],
         )
@@ -2015,7 +2015,7 @@ class TestConnectionRetriesIdempotentGets:
             "metadata": {},
         }
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             side_effect=[httpx.ReadError("reset"), mock_response],
         )
@@ -2034,7 +2034,7 @@ class TestConnectionRetriesIdempotentGets:
         """delete_statement's DELETE must not be retried on a retryable status either -- #140's
         status-code retries apply to GETs only."""
         request_mock = mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=_http_error_response(503),
         )
@@ -2065,7 +2065,7 @@ class TestExecuteStatement:
         }
 
         return mocker.patch.object(
-            connection._dataplane.httpx_client, "request", return_value=mock_response
+            dataplane_httpx(connection), "request", return_value=mock_response
         )
 
     def test_no_label_omits_metadata_labels(
@@ -2513,7 +2513,7 @@ class TestHttpUserAgentProperty:
         assert invalid_credential_connection.http_user_agent == expected
         assert invalid_credential_connection.http_user_agent == Connection.DEFAULT_USER_AGENT
         # Verify the header is applied to the httpx client
-        client = invalid_credential_connection._dataplane.httpx_client
+        client = dataplane_httpx(invalid_credential_connection)
         assert client.headers.get("User-Agent") == expected
 
     def test_custom_user_agent_via_constructor(
@@ -2524,7 +2524,7 @@ class TestHttpUserAgentProperty:
         conn = http_agent_connection_factory(http_user_agent=custom_agent)
         assert conn.http_user_agent == custom_agent
         # Verify the header is applied to the httpx client at construction time
-        assert conn._dataplane.httpx_client.headers.get("User-Agent") == custom_agent
+        assert dataplane_httpx(conn).headers.get("User-Agent") == custom_agent
 
     def test_set_user_agent_via_property(self, invalid_credential_connection: Connection):
         """Test that user agent can be set via property setter."""
@@ -2532,7 +2532,7 @@ class TestHttpUserAgentProperty:
         invalid_credential_connection.http_user_agent = new_agent
         assert invalid_credential_connection.http_user_agent == new_agent
         # Verify the header is updated in the httpx client when property is set
-        client = invalid_credential_connection._dataplane.httpx_client
+        client = dataplane_httpx(invalid_credential_connection)
         assert client.headers.get("User-Agent") == new_agent
 
     def test_set_user_agent_updates_already_built_client_in_place(
@@ -2540,10 +2540,10 @@ class TestHttpUserAgentProperty:
     ):
         """Setting http_user_agent after the (lazily-built) Flink client already exists must
         update that same client's headers live, not just influence a future build."""
-        client = invalid_credential_connection._dataplane.httpx_client  # force lazy build now
+        client = dataplane_httpx(invalid_credential_connection)  # force lazy build now
         new_agent = "updated-app/3.0"
         invalid_credential_connection.http_user_agent = new_agent
-        assert invalid_credential_connection._dataplane.httpx_client is client
+        assert dataplane_httpx(invalid_credential_connection) is client
         assert client.headers.get("User-Agent") == new_agent
 
     def test_set_user_agent_updates_already_built_controlplane_clients_in_place(self):
@@ -2562,7 +2562,7 @@ class TestHttpUserAgentProperty:
             connect_api_key="connect-key",
             connect_api_secret="connect-secret",
         )
-        controlplane_client = conn._controlplane.httpx_client  # force lazy build now
+        controlplane_client = controlplane_httpx(conn)  # force lazy build now
 
         new_agent = "updated-app/4.0"
         conn.http_user_agent = new_agent
@@ -2626,7 +2626,7 @@ class TestHttpTimeoutSecs:
     def test_default_reports_confluent_sql_default(self, invalid_credential_connection: Connection):
         """When not provided, the property reports the effective default, not None."""
         assert invalid_credential_connection.http_timeout_secs == DEFAULT_HTTP_TIMEOUT_SECS
-        assert invalid_credential_connection._dataplane.httpx_client.timeout == httpx.Timeout(
+        assert dataplane_httpx(invalid_credential_connection).timeout == httpx.Timeout(
             DEFAULT_HTTP_TIMEOUT_SECS
         )
 
@@ -2655,7 +2655,7 @@ class TestHttpTimeoutSecs:
         )
         assert conn.http_timeout_secs == timeout_value
         # httpx wraps the timeout into a Timeout(connect, read, write, pool) object.
-        assert conn._dataplane.httpx_client.timeout == httpx.Timeout(timeout_value)
+        assert dataplane_httpx(conn).timeout == httpx.Timeout(timeout_value)
 
 
 class TestComputePoolIdParameter:
@@ -2670,7 +2670,7 @@ class TestComputePoolIdParameter:
             "spec": {"compute_pool_id": "lfcp-custom-pool"},
         }
         mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -2684,8 +2684,8 @@ class TestComputePoolIdParameter:
         )
 
         # Verify the request was made
-        invalid_credential_connection._dataplane.httpx_client.request.assert_called_once()
-        call_kwargs = invalid_credential_connection._dataplane.httpx_client.request.call_args
+        dataplane_httpx(invalid_credential_connection).request.assert_called_once()
+        call_kwargs = dataplane_httpx(invalid_credential_connection).request.call_args
         payload = call_kwargs.kwargs["json"]
 
         # Verify the compute_pool_id in the payload matches the provided one
@@ -2710,7 +2710,7 @@ class TestComputePoolIdParameter:
             "spec": {"compute_pool_id": "cp-id"},
         }
         mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -2719,7 +2719,7 @@ class TestComputePoolIdParameter:
         invalid_credential_connection._execute_statement("SELECT 1", ExecutionMode.SNAPSHOT)
 
         # Verify the payload uses the connection's compute_pool_id
-        call_kwargs = invalid_credential_connection._dataplane.httpx_client.request.call_args
+        call_kwargs = dataplane_httpx(invalid_credential_connection).request.call_args
         payload = call_kwargs.kwargs["json"]
         assert payload["spec"]["compute_pool_id"] == "cp-id"  # from fixture
 
@@ -2728,13 +2728,15 @@ class TestComputePoolIdParameter:
         mock_response = mocker.Mock()
         mock_response.json.return_value = {"name": "test-statement", "spec": {}}
         mocker.patch.object(
-            poolless_connection._dataplane.httpx_client, "request", return_value=mock_response
+            dataplane_httpx(poolless_connection),
+            "request",
+            return_value=mock_response,
         )
         mock_log_info = mocker.patch("confluent_sql.connection.logger.info")
 
         poolless_connection._execute_statement("SELECT 1", ExecutionMode.SNAPSHOT)
 
-        payload = poolless_connection._dataplane.httpx_client.request.call_args.kwargs["json"]
+        payload = dataplane_httpx(poolless_connection).request.call_args.kwargs["json"]
         assert "compute_pool_id" not in payload["spec"]
 
         # No connection default means there is nothing to "override" -- stay silent.
@@ -2753,7 +2755,9 @@ class TestComputePoolIdParameter:
             "spec": {"compute_pool_id": "lfcp-explicit"},
         }
         mocker.patch.object(
-            poolless_connection._dataplane.httpx_client, "request", return_value=mock_response
+            dataplane_httpx(poolless_connection),
+            "request",
+            return_value=mock_response,
         )
         mock_log_info = mocker.patch("confluent_sql.connection.logger.info")
 
@@ -2761,7 +2765,7 @@ class TestComputePoolIdParameter:
             "SELECT 1", ExecutionMode.SNAPSHOT, compute_pool_id="lfcp-explicit"
         )
 
-        payload = poolless_connection._dataplane.httpx_client.request.call_args.kwargs["json"]
+        payload = dataplane_httpx(poolless_connection).request.call_args.kwargs["json"]
         assert payload["spec"]["compute_pool_id"] == "lfcp-explicit"
 
         log_messages = [str(call) for call in mock_log_info.call_args_list]
@@ -2784,8 +2788,8 @@ class TestComputePoolIdParameter:
             "name": "test-statement",
             "spec": {"compute_pool_id": "cp-id"},
         }
-        mocker.patch.object(
-            invalid_credential_connection._dataplane.httpx_client,
+        request_mock = mocker.patch.object(
+            dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
         )
@@ -2795,9 +2799,7 @@ class TestComputePoolIdParameter:
             "SELECT 1", ExecutionMode.SNAPSHOT, compute_pool_id=falsy_per_call_pool
         )
 
-        payload = invalid_credential_connection._dataplane.httpx_client.request.call_args.kwargs[
-            "json"
-        ]
+        payload = request_mock.call_args.kwargs["json"]
         assert payload["spec"]["compute_pool_id"] == "cp-id"  # the connection default
 
         log_messages = [str(call) for call in mock_log_info.call_args_list]
@@ -2891,7 +2893,7 @@ class TestDryRunStatement:
 
     @pytest.fixture
     def request_mock(self, invalid_credential_connection: Connection, mocker):
-        return mocker.patch.object(invalid_credential_connection._dataplane.httpx_client, "request")
+        return mocker.patch.object(dataplane_httpx(invalid_credential_connection), "request")
 
     @staticmethod
     def _submitted_spec(request_mock) -> dict[str, Any]:
