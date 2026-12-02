@@ -179,6 +179,42 @@ class TestTimeoutsReachTheConnection:
         assert conn.http_timeout_secs == 3.0
         assert dataplane_httpx(conn).timeout == httpx.Timeout(3.0)
 
+    def test_timeouts_may_be_replaced_after_construction(
+        self, connection_factory: ConnectionFactory
+    ):
+        """`timeouts` shipped as a plain attribute, so assigning to it works and must keep
+        working: the result reader consults `conn.timeouts` on every read, so a replacement
+        retunes live connections."""
+        conn = connection_factory(**self.BASE_KWARGS)
+        replacement = Timeouts(
+            httpx_request_timeout_secs=4.0, statement_results_response_wallclock_secs=90.0
+        )
+
+        conn.timeouts = replacement
+
+        assert conn.timeouts is replacement
+        assert conn.http_timeout_secs == 4.0
+
+    def test_replacement_reaches_an_httpx_client_not_yet_built(
+        self, connection_factory: ConnectionFactory
+    ):
+        conn = connection_factory(**self.BASE_KWARGS)
+
+        conn.timeouts = Timeouts(httpx_request_timeout_secs=4.0)
+
+        assert dataplane_httpx(conn).timeout == httpx.Timeout(4.0)
+
+    def test_replacement_leaves_an_already_built_httpx_client_alone(
+        self, connection_factory: ConnectionFactory
+    ):
+        conn = connection_factory(**self.BASE_KWARGS)
+        built = dataplane_httpx(conn)
+
+        conn.timeouts = Timeouts(httpx_request_timeout_secs=4.0)
+
+        assert built.timeout == httpx.Timeout(DEFAULT_TIMEOUTS.httpx_request_timeout_secs)
+        assert conn.http_timeout_secs == 4.0
+
     def test_connection_requires_timeouts(self):
         """Unlike `connect()`, `Connection()` takes no default: the caller supplies one."""
         with pytest.raises(TypeError, match="timeouts"):
@@ -2669,7 +2705,7 @@ class TestComputePoolIdParameter:
             "name": "test-statement",
             "spec": {"compute_pool_id": "lfcp-custom-pool"},
         }
-        mocker.patch.object(
+        request_mock = mocker.patch.object(
             dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
@@ -2684,8 +2720,8 @@ class TestComputePoolIdParameter:
         )
 
         # Verify the request was made
-        dataplane_httpx(invalid_credential_connection).request.assert_called_once()
-        call_kwargs = dataplane_httpx(invalid_credential_connection).request.call_args
+        request_mock.assert_called_once()
+        call_kwargs = request_mock.call_args
         payload = call_kwargs.kwargs["json"]
 
         # Verify the compute_pool_id in the payload matches the provided one
@@ -2709,7 +2745,7 @@ class TestComputePoolIdParameter:
             "name": "test-statement",
             "spec": {"compute_pool_id": "cp-id"},
         }
-        mocker.patch.object(
+        request_mock = mocker.patch.object(
             dataplane_httpx(invalid_credential_connection),
             "request",
             return_value=mock_response,
@@ -2719,7 +2755,7 @@ class TestComputePoolIdParameter:
         invalid_credential_connection._execute_statement("SELECT 1", ExecutionMode.SNAPSHOT)
 
         # Verify the payload uses the connection's compute_pool_id
-        call_kwargs = dataplane_httpx(invalid_credential_connection).request.call_args
+        call_kwargs = request_mock.call_args
         payload = call_kwargs.kwargs["json"]
         assert payload["spec"]["compute_pool_id"] == "cp-id"  # from fixture
 
@@ -2727,7 +2763,7 @@ class TestComputePoolIdParameter:
         """With no per-call argument and no connection default, spec carries no pool."""
         mock_response = mocker.Mock()
         mock_response.json.return_value = {"name": "test-statement", "spec": {}}
-        mocker.patch.object(
+        request_mock = mocker.patch.object(
             dataplane_httpx(poolless_connection),
             "request",
             return_value=mock_response,
@@ -2736,7 +2772,7 @@ class TestComputePoolIdParameter:
 
         poolless_connection._execute_statement("SELECT 1", ExecutionMode.SNAPSHOT)
 
-        payload = dataplane_httpx(poolless_connection).request.call_args.kwargs["json"]
+        payload = request_mock.call_args.kwargs["json"]
         assert "compute_pool_id" not in payload["spec"]
 
         # No connection default means there is nothing to "override" -- stay silent.
@@ -2754,7 +2790,7 @@ class TestComputePoolIdParameter:
             "name": "test-statement",
             "spec": {"compute_pool_id": "lfcp-explicit"},
         }
-        mocker.patch.object(
+        request_mock = mocker.patch.object(
             dataplane_httpx(poolless_connection),
             "request",
             return_value=mock_response,
@@ -2765,7 +2801,7 @@ class TestComputePoolIdParameter:
             "SELECT 1", ExecutionMode.SNAPSHOT, compute_pool_id="lfcp-explicit"
         )
 
-        payload = dataplane_httpx(poolless_connection).request.call_args.kwargs["json"]
+        payload = request_mock.call_args.kwargs["json"]
         assert payload["spec"]["compute_pool_id"] == "lfcp-explicit"
 
         log_messages = [str(call) for call in mock_log_info.call_args_list]

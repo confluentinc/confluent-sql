@@ -1512,8 +1512,16 @@ class Connection:
 
     @property
     def timeouts(self) -> Timeouts:
-        """The timeout settings this connection was built with."""
+        """The timeout settings in effect: those this connection was built with, unless replaced
+        by assignment."""
         return self._transport.timeouts
+
+    @timeouts.setter
+    def timeouts(self, value: Timeouts) -> None:
+        """Replace the timeout settings. Result reads consult them on every read, and an httpx
+        client built later takes `httpx_request_timeout_secs` from them; a client already built
+        keeps the timeout it was built with."""
+        self._transport.timeouts = value
 
     @property
     def http_timeout_secs(self) -> float:
