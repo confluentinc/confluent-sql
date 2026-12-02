@@ -15,6 +15,7 @@ from confluent_sql.statement_properties import (
     SnapshotWriteMode,
     StatementProperties,
 )
+from tests.conftest import dataplane_httpx
 
 
 @pytest.fixture()
@@ -42,7 +43,7 @@ class TestExecuteStatementProperties:
             "status": {"phase": "RUNNING"},
         }
         return mocker.patch.object(
-            connection._dataplane.httpx_client, "request", return_value=mock_response
+            dataplane_httpx(connection), "request", return_value=mock_response
         )
 
     def test_properties_none_uses_defaults(self, invalid_credential_connection, mocker):

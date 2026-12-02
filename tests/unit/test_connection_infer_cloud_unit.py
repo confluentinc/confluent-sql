@@ -108,7 +108,7 @@ def _connect(**overrides: Any) -> Connection:
 class TestInference:
     def test_global_key_infers_endpoint_from_cmk(self, cmk: FakeCmk) -> None:
         conn = _connect()
-        assert conn._flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
+        assert conn._transport.flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
 
     @pytest.mark.parametrize(
         "cloud,region",
@@ -117,7 +117,10 @@ class TestInference:
     def test_cloud_is_lowercased_in_endpoint(self, cmk: FakeCmk, cloud: str, region: str) -> None:
         cmk.clusters = [_cluster(cloud=cloud, region=region)]
         conn = _connect()
-        assert conn._flink_endpoint == f"https://flink.{region}.{cloud.lower()}.confluent.cloud"
+        assert (
+            conn._transport.flink_endpoint
+            == f"https://flink.{region}.{cloud.lower()}.confluent.cloud"
+        )
 
     def test_one_list_call_serves_cluster_id_and_cloud_region(self, cmk: FakeCmk) -> None:
         conn = _connect()
@@ -131,7 +134,7 @@ class TestInference:
 
     def test_seeded_cluster_id_uses_get_by_id_and_needs_no_database(self, cmk: FakeCmk) -> None:
         conn = _connect(database="", database_kafka_cluster_id="lkc-1")
-        assert conn._flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
+        assert conn._transport.flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
         assert cmk.urls == [f"{CLUSTERS_URL}/lkc-1"]
         assert conn._resolve_kafka_cluster_id() == "lkc-1"
 
@@ -211,12 +214,12 @@ class TestPublicProperties:
 class TestPrecedence:
     def test_explicit_endpoint_makes_no_cmk_call(self, cmk: FakeCmk) -> None:
         conn = _connect(endpoint="https://flink.private.example.com/")
-        assert conn._flink_endpoint == "https://flink.private.example.com"
+        assert conn._transport.flink_endpoint == "https://flink.private.example.com"
         assert cmk.calls == []
 
     def test_explicit_pair_makes_no_cmk_call(self, cmk: FakeCmk) -> None:
         conn = _connect(cloud_provider="gcp", cloud_region="eu-west-1")
-        assert conn._flink_endpoint == "https://flink.eu-west-1.gcp.confluent.cloud"
+        assert conn._transport.flink_endpoint == "https://flink.eu-west-1.gcp.confluent.cloud"
         assert cmk.calls == []
 
     def test_explicit_pair_beside_endpoint_wins_for_artifacts(self, cmk: FakeCmk) -> None:
@@ -243,7 +246,7 @@ class TestHalfSuppliedPair:
     )
     def test_missing_half_is_completed_in_one_lookup(self, cmk: FakeCmk, kwargs: dict) -> None:
         conn = _connect(**kwargs)
-        assert conn._flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
+        assert conn._transport.flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
         assert (conn.cloud_provider, conn.cloud_region) == ("aws", "us-east-2")
         assert cmk.urls == [CLUSTERS_URL]
 
@@ -265,7 +268,7 @@ class TestHalfSuppliedPair:
 
     def test_endpoint_beside_half_pair_still_wins_with_no_lookup(self, cmk: FakeCmk) -> None:
         conn = _connect(endpoint="https://flink.example.com", cloud_provider="gcp")
-        assert conn._flink_endpoint == "https://flink.example.com"
+        assert conn._transport.flink_endpoint == "https://flink.example.com"
         assert cmk.calls == []
 
     @pytest.mark.parametrize(
@@ -306,7 +309,7 @@ class TestMismatchError:
 
     def test_seeded_id_with_matching_database_connects(self, cmk: FakeCmk) -> None:
         conn = _connect(database=DB, database_kafka_cluster_id="lkc-1")
-        assert conn._flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
+        assert conn._transport.flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
 
     def test_every_disagreement_is_reported_together(self, cmk: FakeCmk) -> None:
         with pytest.raises(ClusterMismatchError) as exc:
@@ -328,7 +331,7 @@ class TestMismatchError:
             cloud_provider="gcp",
             cloud_region="eu-west-1",
         )
-        assert conn._flink_endpoint == "https://flink.eu-west-1.gcp.confluent.cloud"
+        assert conn._transport.flink_endpoint == "https://flink.eu-west-1.gcp.confluent.cloud"
         assert cmk.calls == []
 
     def test_is_an_operational_error_and_exported(self) -> None:
@@ -364,7 +367,7 @@ class TestPrivateNetworkWarning:
         assert len(warnings) == 1
         assert "private" in warnings[0].lower()
         assert "endpoint" in warnings[0]
-        assert conn._flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
+        assert conn._transport.flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
 
     @pytest.mark.parametrize(
         "cluster",

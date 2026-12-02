@@ -49,7 +49,6 @@ from .oauth.holder import ProviderFactory, acquire
 from .oauth.provider import CCloudOAuth, OAuthMetrics, OAuthProvider
 from .polling import poll_until
 from .service_client import (
-    ServiceClient,
     StatusExceptions,
     raise_for_status_as_operational_error,
 )
@@ -62,6 +61,7 @@ from .statement_properties import (
     validate_properties_dict,
 )
 from .tableflow import TableflowApi
+from .transport import ConnectionTransport, flink_endpoint_for, resolve_flink_endpoint
 from .types import PropertiesDict, RowPythonTypes
 from .utils import DEFAULT_USER_AGENT
 from .utils import next_page_token as parse_next_page_token
@@ -346,16 +346,6 @@ class Connection:
 
     DEFAULT_USER_AGENT = DEFAULT_USER_AGENT
 
-    # Also the host for artifact routes (`/artifact/v1`); `controlplane_endpoint` redirects them.
-    _DEFAULT_CONTROLPLANE_ENDPOINT = "https://api.confluent.cloud"
-    """Control-plane host (Tableflow, Connect, Artifact, CMK) -- distinct from the Flink gateway."""
-
-    _CLOUD_INFERENCE_HINT = (
-        "; alternatively pass database with a global API key or auth='oauth' and the missing "
-        "cloud settings will be inferred from the database's Kafka cluster"
-    )
-    """Appended to the error for a missing cloud provider or region."""
-
     environment_id: str
     compute_pool_id: str | None
     statement_results_page_fetch_pause_secs: float
@@ -407,21 +397,10 @@ class Connection:
     """The resolved credential mode (API key, BYOIDC or oauth): what each plane and control-plane
     surface authenticates with, and the reauthentication policy. See `ConnectionCredentials`."""
 
-    # --- HTTP configuration
-    _flink_endpoint: str
-    _controlplane_endpoint: str
-    """Base URL for the control plane (Tableflow, Connect, Artifact, CMK), distinct from the Flink
-    gateway."""
-    _http_user_agent: str
-    timeouts: Timeouts
-    """The timeout settings this connection was built with."""
-
     # --- Transport
-    _dataplane: ServiceClient
-    """The Flink gateway (data plane) client. Its httpx client is built on first request, so that
-    construction never blocks on the network call organization_id inference may need."""
-    _controlplane: ServiceClient
-    """The one control-plane client (Tableflow, CMK, organization lookup, Connect, Artifacts). Built
+    _transport: ConnectionTransport
+    """The HTTP plumbing: the Flink gateway (data plane) and control-plane `ServiceClient`s, their
+    endpoints, User-Agent and timeouts. See `ConnectionTransport`. The control-plane client is built
     without credentials: `_controlplane_request` attaches the calling surface's from `_credentials`
     to each request."""
 
@@ -433,7 +412,7 @@ class Connection:
     _connector_api: ConnectorApi | None
     """Lazily composed on first connector method call; None until then."""
 
-    def __init__(  # noqa: PLR0913, PLR0915, PLR0912
+    def __init__(  # noqa: PLR0913
         self,
         environment_id: str,
         cloud_provider: str | None,
@@ -625,74 +604,37 @@ class Connection:
         self._closed = False
         self._database = database
         self.local_time_zone = local_time_zone
-        # Must exist before the http_user_agent setter runs below, since its guards check these.
-        self._dataplane = ServiceClient(
-            self._build_dataplane_client, send_policy=self._credentials.send_with_policy
+        # Both httpx clients are built lazily on first request (see ConnectionTransport), so the
+        # Flink endpoint and organization id may still be settled below, and a surface with no
+        # usable credential still constructs fine -- the error surfaces only when that surface is
+        # invoked (`ConnectionCredentials.for_surface`). Validates the user agent (default if None).
+        self._transport = ConnectionTransport(
+            credentials=self._credentials,
+            timeouts=timeouts,
+            user_agent=http_user_agent if http_user_agent is not None else self.DEFAULT_USER_AGENT,
+            controlplane_endpoint=controlplane_endpoint,
+            dataplane_path=lambda: (
+                f"/sql/v1/organizations/{self.organization_id}/environments/{self.environment_id}"
+            ),
         )
-        self._controlplane = ServiceClient(
-            self._build_controlplane_client, send_policy=self._credentials.send_with_policy
+
+        # The Flink gateway endpoint the data-plane client will target, or None to infer it from
+        # the database's Kafka cluster at the end of __init__, once the credentials are wired.
+        flink_endpoint = resolve_flink_endpoint(
+            endpoint=endpoint,
+            cloud_provider=cloud_provider,
+            cloud_region=cloud_region,
+            can_infer=bool(
+                (database or database_kafka_cluster_id)
+                and (oauth_cfg is not None or global_key_provided)
+            ),
         )
-
-        # Set user agent (validation happens in setter, default if None)
-        self.http_user_agent = (
-            http_user_agent if http_user_agent is not None else self.DEFAULT_USER_AGENT
-        )
-
-        self.timeouts = timeouts
-
-        # Single source of truth for the endpoint-vs-cloud-info gate (#213): connect() no longer
-        # duplicates this, so direct Connection() construction and connect() report the same
-        # per-field errors. Per-field wording (rather than one combined message) gives the caller
-        # the more specific complaint. Precedence: endpoint, then a complete provider+region pair
-        # (both trusted, no requests), then (#310) inference from the database's Kafka cluster via
-        # CMK, which fills in whichever half is missing and checks the half that was supplied.
-        explicit_pair = bool(cloud_provider and cloud_region)
-        can_infer = bool(
-            (database or database_kafka_cluster_id)
-            and (oauth_cfg is not None or global_key_provided)
-        )
-        infer_cloud = False
-        if endpoint or explicit_pair:
-            # Trusted as given, no lookup. A provider/region supplied beside an endpoint is used
-            # only to scope artifact calls (#319), so providing it there is legitimate, not
-            # redundant.
-            pass
-        elif can_infer:
-            infer_cloud = True
-        elif not cloud_provider:
-            raise InterfaceError(
-                "Cloud provider is required when endpoint is not provided"
-                + self._CLOUD_INFERENCE_HINT
-            )
-        else:
-            raise InterfaceError(
-                "Cloud region is required when endpoint is not provided"
-                + self._CLOUD_INFERENCE_HINT
-            )
-
-        # Resolve the Flink gateway endpoint the data-plane client will target. When inferring,
-        # it is settled at the end of __init__, once the credentials are wired.
-        if infer_cloud:
-            endpoint = ""
-        elif not endpoint:
-            # Construct the endpoint URL based on cloud provider and region.
-            endpoint = f"https://flink.{cloud_region}.{cloud_provider}.confluent.cloud"
-        else:
-            # Strip trailing slash if user provided one, to ensure clean URL construction
-            endpoint = endpoint.rstrip("/")
-
-        self._flink_endpoint = endpoint
-
-        # Control-plane (Tableflow, Connect, Artifact, CMK) plumbing. The httpx client is built
-        # lazily on first use so a connection that never touches the control plane pays nothing,
-        # and a surface with no usable credential still constructs fine -- the error surfaces only
-        # when that surface is invoked (`ConnectionCredentials.for_surface`).
-        self._controlplane_endpoint = (
-            controlplane_endpoint or self._DEFAULT_CONTROLPLANE_ENDPOINT
-        ).rstrip("/")
+        infer_cloud = flink_endpoint is None
+        if flink_endpoint is not None:
+            self._transport.set_flink_endpoint(flink_endpoint)
 
         if oauth_cfg is not None:
-            self._init_oauth(oauth_cfg, organization_id, timeouts, oauth_provider_factory)
+            self._init_oauth(oauth_cfg, organization_id, oauth_provider_factory)
         else:
             self._credentials.configure_api_key_mode(byoidc=byoidc, keys=keys)
         self._connector_api = None
@@ -719,15 +661,11 @@ class Connection:
                 self._organization_id_value = self._resolve_organization_id()
             if infer_cloud:
                 # Eager for the same reason (#310): no cluster / several clusters / no access
-                # surface from connect(), and `_flink_endpoint` stays a plain attribute.
+                # surface from connect(), and the Flink endpoint is settled before first use.
                 self._resolve_cloud_from_cluster()
         except BaseException:
             self.close()  # release the control-plane client the lookups built
             raise
-
-    @property
-    def _service_clients(self) -> tuple[ServiceClient, ...]:
-        return (self._dataplane, self._controlplane)
 
     def close(self) -> None:
         """
@@ -739,8 +677,7 @@ class Connection:
         """
         if not self._closed:
             self._closed = True
-            for service_client in self._service_clients:
-                service_client.close()
+            self._transport.close()
         else:
             logger.info("Trying to close a closed connection, ignoring")
 
@@ -1216,7 +1153,7 @@ class Connection:
         has_more_pages = True
         next_page_token: str | None = None
         while has_more_pages:
-            response = self._dataplane.request("/statements", params=parameters)
+            response = self._transport.dataplane_request("/statements", params=parameters)
             resp_json = response.json()
             statements_json = resp_json.get("data", [])
             statements.extend(Statement.from_response(self, s) for s in statements_json)
@@ -1312,7 +1249,7 @@ class Connection:
             statement_name = statement
 
         logger.info(f"Deleting statement {statement_name}")
-        response = self._dataplane.request(
+        response = self._transport.dataplane_request(
             f"/statements/{statement_name}", method="DELETE", raise_for_status=False
         )
         if response.status_code == 404:
@@ -1391,7 +1328,7 @@ class Connection:
 
         logger.info(f"Stopping statement {statement_name}")
         patch_ops = [{"op": "replace", "path": "/spec/stopped", "value": True}]
-        response = self._dataplane.request(
+        response = self._transport.dataplane_request(
             f"/statements/{statement_name}",
             method="PATCH",
             content=json.dumps(patch_ops),
@@ -1574,6 +1511,19 @@ class Connection:
         self._local_time_zone = value
 
     @property
+    def timeouts(self) -> Timeouts:
+        """The timeout settings in effect: those this connection was built with, unless replaced
+        by assignment."""
+        return self._transport.timeouts
+
+    @timeouts.setter
+    def timeouts(self, value: Timeouts) -> None:
+        """Replace the timeout settings. Result reads consult them on every read, and an httpx
+        client built later takes `httpx_request_timeout_secs` from them; a client already built
+        keeps the timeout it was built with."""
+        self._transport.timeouts = value
+
+    @property
     def http_timeout_secs(self) -> float:
         """
         Get the timeout (in seconds) applied to each HTTP request; shorthand for
@@ -1589,7 +1539,7 @@ class Connection:
         Returns:
             The current User-Agent string
         """
-        return self._http_user_agent
+        return self._transport.user_agent
 
     @http_user_agent.setter
     def http_user_agent(self, value: str) -> None:
@@ -1609,18 +1559,7 @@ class Connection:
         Example:
             conn.http_user_agent = "my-app/1.0"
         """
-        if not isinstance(value, str):
-            raise InterfaceError(f"http_user_agent must be a string, got {type(value).__name__}")
-
-        if len(value) < 1 or len(value) > 100:
-            raise InterfaceError(
-                f"http_user_agent length must be between 1 and 100 characters, got {len(value)}"
-            )
-
-        self._http_user_agent = value
-
-        for service_client in self._service_clients:
-            service_client.set_user_agent(value)
+        self._transport.user_agent = value
 
     def register_row_type(self, class_for_flink_row: type[RowPythonTypes]) -> None:
         """Register a user-defined namedtuple, NamedTuple, or @dataclass class to be used
@@ -1801,7 +1740,7 @@ class Connection:
                 payload["metadata"] = {"labels": labels_dict}
 
         # Submit statement using the API
-        res = self._dataplane.request("/statements", method="POST", json=payload)
+        res = self._transport.dataplane_request("/statements", method="POST", json=payload)
         return res.json()
 
     def _get_statement(self, statement_name: str, *, ctx: Context = BACKGROUND) -> dict[str, Any]:
@@ -1823,7 +1762,9 @@ class Connection:
             OperationalError: If other API errors occur
         """
         try:
-            return self._dataplane.request(f"/statements/{statement_name}", ctx=ctx).json()
+            return self._transport.dataplane_request(
+                f"/statements/{statement_name}", ctx=ctx
+            ).json()
         except OperationalError as e:
             # Check if this is a 404 error
             if e.http_status_code == 404:
@@ -1859,7 +1800,7 @@ class Connection:
             next_url = f"/statements/{statement_name}/results"
 
         try:
-            response = self._dataplane.request(next_url, ctx=ctx).json()
+            response = self._transport.dataplane_request(next_url, ctx=ctx).json()
         except OperationalError as e:
             # Check if this is a 404 error indicating the statement was deleted
             if e.http_status_code == 404:
@@ -1908,42 +1849,6 @@ class Connection:
 
         return (results, next_url)
 
-    def _build_controlplane_client(self) -> httpx.Client:
-        """Build the control-plane httpx client; run by `_controlplane` on first use.
-
-        Carries no auth of its own: every surface targets the same host but authenticates with its
-        own credential, so each request supplies it (see `_controlplane_request`).
-        """
-        return httpx.Client(
-            base_url=self._controlplane_endpoint,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": self._http_user_agent,
-            },
-            timeout=self.timeouts.httpx_request_timeout_secs,
-        )
-
-    def _build_dataplane_client(self) -> httpx.Client:
-        """Build the Flink gateway httpx client; run by `_dataplane` on first use.
-
-        Deferred rather than built in __init__ so a connection that never runs a statement pays
-        nothing for the gateway client. base_url embeds organization_id, which __init__ has
-        already settled.
-        """
-        base_url = (
-            f"{self._flink_endpoint}/sql/v1/organizations/{self.organization_id}"
-            f"/environments/{self.environment_id}"
-        )
-        return httpx.Client(
-            auth=self._credentials.flink_auth,
-            base_url=base_url,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": self._http_user_agent,
-            },
-            timeout=self.timeouts.httpx_request_timeout_secs,
-        )
-
     def _controlplane_request(
         self,
         surface: ControlPlaneSurface,
@@ -1968,7 +1873,7 @@ class Connection:
         """
         if self._closed:
             raise InterfaceError("Connection is closed")
-        return self._controlplane.request(
+        return self._transport.controlplane_request(
             url,
             method,
             raise_for_status,
@@ -1991,7 +1896,7 @@ class Connection:
                 environment_id=self.environment_id,
                 cloud_provider=self._cloud_provider,
                 cloud_region=self._cloud_region,
-                endpoint=self._flink_endpoint,
+                endpoint=self._transport.flink_endpoint,
             )
         return self._artifacts_api
 
@@ -2161,21 +2066,20 @@ class Connection:
 
         self._cloud_provider = cluster.cloud
         self._cloud_region = cluster.region
-        self._flink_endpoint = f"https://flink.{cluster.region}.{cluster.cloud}.confluent.cloud"
+        self._transport.set_flink_endpoint(flink_endpoint_for(cluster.cloud, cluster.region))
         if cluster.private_only:
             logger.warning(
                 "Kafka cluster '%s' appears to be reachable only over private networking, but "
                 "the inferred Flink endpoint '%s' is the public one; if statements fail or "
                 "tables go missing, pass the private endpoint as endpoint to connect().",
                 cluster.id,
-                self._flink_endpoint,
+                self._transport.flink_endpoint,
             )
 
     def _init_oauth(
         self,
         oauth_cfg: CCloudOAuthConfig,
         organization_id: str,
-        timeouts: Timeouts,
         provider_factory: ProviderFactory,
     ) -> None:
         """The `auth="oauth"` half of `__init__`: log in (or join or reuse the process's login),
@@ -2201,8 +2105,8 @@ class Connection:
             provider = acquire(
                 oauth_cfg,
                 organization_id or None,
-                http_timeout_secs=timeouts.httpx_request_timeout_secs,
-                http_user_agent=self._http_user_agent,
+                http_timeout_secs=self.http_timeout_secs,
+                http_user_agent=self._transport.user_agent,
                 provider_factory=provider_factory,
                 # Get a callback upon successful login to validate/set the organization if
                 # not provided.
