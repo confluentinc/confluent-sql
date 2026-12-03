@@ -95,8 +95,9 @@ def apply_status_policy(
     error_prefix: str | None = None,
 ) -> None:
     """Raise for an error response: the exception `status_exceptions` builds for its status, if
-    mapped; otherwise the standard `OperationalError` translation, led by `error_prefix` (or the
-    default lead-in when None). A 2xx response returns normally.
+    mapped (chained from the `httpx.HTTPStatusError`, like the standard translation); otherwise the
+    standard `OperationalError` translation, led by `error_prefix` (or the default lead-in when
+    None). A 2xx response returns normally.
 
     This is the single translation step `ServiceClient.request` ends in; test fakes standing in for
     a `Requester` call it too, so they exercise the real mapping.
@@ -105,7 +106,15 @@ def apply_status_policy(
         status = response.status_code
         factory = status_exceptions.get(status)
         if factory is not None and not 200 <= status < 300:
-            raise factory(response)
+            mapped = factory(response)
+            # Chain the underlying httpx.HTTPStatusError, as the standard translation below does,
+            # so a caller reading __cause__ can still reach the response. A response that will not
+            # raise (a test stand-in) leaves nothing to chain.
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as status_error:
+                raise mapped from status_error
+            raise mapped
     # Falls through for an unmapped error; a success is left to `raise_for_status` to wave through.
     if error_prefix is None:
         raise_for_status_as_operational_error(response)

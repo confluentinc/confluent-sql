@@ -7,9 +7,7 @@ connections to Confluent SQL services.
 
 from __future__ import annotations
 
-import json
 import logging
-import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -39,19 +37,14 @@ from .exceptions import (
     InternalError,
     OperationalError,
     ProgrammingError,
-    StatementDeletedError,
-    StatementNotFoundError,
 )
 from .execution_mode import ExecutionMode
 from .oauth.config import CCloudOAuthConfig
 from .oauth.holder import ProviderFactory, acquire
 from .oauth.provider import CCloudOAuth, OAuthMetrics, OAuthProvider
-from .polling import poll_until
 from .service_client import (
     StatusExceptions,
-    raise_for_status_as_operational_error,
 )
-from .statement import LABEL_PREFIX as STATEMENT_LABEL_PREFIX
 from .statement import ChangelogRow, Statement
 from .statement_properties import (
     Property,
@@ -59,6 +52,7 @@ from .statement_properties import (
     StatementProperties,
     validate_properties_dict,
 )
+from .statements_api import StatementsApi
 from .tableflow import TableflowApi
 from .transport import ConnectionTransport, flink_endpoint_for, resolve_flink_endpoint
 from .types import PropertiesDict, RowPythonTypes, RowTypeRegistry
@@ -408,6 +402,9 @@ class Connection:
     """Lazily composed on first `get_artifacts_api()` call; None until then."""
     _tableflow_api: TableflowApi | None
     """Lazily composed on first `get_tableflow_api()` call; None until then."""
+
+    _statements_api: StatementsApi | None
+    """Lazily composed on first use of `_statements`; None until then."""
     _connector_api: ConnectorApi | None
     """Lazily composed on first connector method call; None until then."""
 
@@ -638,6 +635,7 @@ class Connection:
             self._credentials.configure_api_key_mode(byoidc=byoidc, keys=keys)
         self._connector_api = None
         self._tableflow_api = None
+        self._statements_api = None
         self._artifacts_api = None
         # Kept even alongside an explicit endpoint: the endpoint still decides where requests go,
         # but `resolve_artifact_scope` prefers these over parsing the host, which private-link
@@ -1125,49 +1123,12 @@ class Connection:
             for stmt in statements:
                 connection.delete_statement(stmt)
         """
-
-        # Server-side filters: only include a query parameter when its filter was supplied.
-        parameters: dict[str, str | int] = {"page_size": page_size}
-        if label is not None:
-            if not label.startswith(STATEMENT_LABEL_PREFIX):
-                # Append prefix and make it a label selector for the API query parameter. The API
-                # expects the full label key, which includes the prefix, but we want to allow
-                # users to filter by just the end-user portion of the label.
-                parameters["label_selector"] = f"{STATEMENT_LABEL_PREFIX}{label}=true"
-            else:
-                parameters["label_selector"] = f"{label}=true"
-
-        if compute_pool_id is not None:
-            parameters["spec.compute_pool_id"] = compute_pool_id
-
-        if name_contains is not None:
-            parameters["statement_name_search_query"] = name_contains
-            # The server only honors statement_name_search_query when time_ordered=true is also
-            # present; without it the search term is silently ignored and every statement is
-            # returned. Verified empirically against /sql/v1 -- see the originating PR.
-            parameters["time_ordered"] = "true"
-
-        statements: list[Statement] = []
-
-        has_more_pages = True
-        next_page_token: str | None = None
-        while has_more_pages:
-            response = self._transport.dataplane_request("/statements", params=parameters)
-            resp_json = response.json()
-            statements_json = resp_json.get("data", [])
-            statements.extend(
-                Statement.from_response(self._row_type_registry, s) for s in statements_json
-            )
-
-            # Check if there are more pages to fetch based on the presence of a 'next' link in the
-            # response metadata. The 'next' value will be an entire URL, but we just need to extract
-            # the page token from it for the next request.
-            next_page_token = self._get_next_page_token(resp_json.get("metadata", {}).get("next"))
-            if next_page_token:
-                parameters["page_token"] = next_page_token
-            has_more_pages = next_page_token is not None
-
-        return statements
+        return self._statements.list(
+            label=label,
+            compute_pool_id=compute_pool_id,
+            name_contains=name_contains,
+            page_size=page_size,
+        )
 
     def get_statement(self, statement: str | Statement) -> Statement:
         """
@@ -1204,19 +1165,7 @@ class Connection:
                 # Results are ready
                 ...
         """
-        if isinstance(statement, Statement):
-            statement_name = statement.name
-        else:
-            if not isinstance(statement, str):
-                raise TypeError(
-                    "Statement must be specified by name or Statement object, "
-                    f"got {type(statement)}"
-                )
-            statement_name = statement
-
-        logger.info(f"Getting statement '{statement_name}'")
-        response_dict = self._get_statement(statement_name)
-        return Statement.from_response(self._row_type_registry, response_dict)
+        return self._statements.get(statement)
 
     def delete_statement(self, statement: str | Statement) -> None:
         """
@@ -1234,35 +1183,7 @@ class Connection:
             passed a Statement object representing a still running statement, the delete
             operation will be performed, causing the statement to be stopped and deleted.
         """
-
-        if isinstance(statement, Statement):
-            if statement.is_deleted:
-                logger.info(f"Statement {statement.name} is already deleted, ignoring")
-                return
-            statement_name = statement.name
-        else:
-            if not isinstance(statement, str):
-                raise TypeError(
-                    "Statement to delete must be specified by name or Statement object, "
-                    f"got {type(statement)}"
-                )
-
-            statement_name = statement
-
-        logger.info(f"Deleting statement {statement_name}")
-        response = self._transport.dataplane_request(
-            f"/statements/{statement_name}", method="DELETE", raise_for_status=False
-        )
-        if response.status_code == 404:
-            # The statement is already gone, so there is nothing to delete.
-            logger.info(f"Statement '{statement_name}' not found while deleting, ignoring")
-        else:
-            raise_for_status_as_operational_error(response, prefix="Error deleting statement")
-
-        if isinstance(statement, Statement):
-            # Mark the Statement object as deleted for if the caller still is interested in its
-            # reference.
-            statement.set_deleted()
+        self._statements.delete(statement)
 
     def stop_statement(
         self,
@@ -1311,98 +1232,7 @@ class Connection:
             OperationalError: On other API errors, on timeout, or if the statement transitions to
                 FAILED while waiting.
         """
-        if isinstance(statement, Statement):
-            if statement.phase.is_terminal:
-                logger.info(
-                    f"Statement {statement.name} is already in terminal phase "
-                    f"{statement.phase.value}, nothing to stop"
-                )
-                return statement
-            statement_name = statement.name
-        else:
-            if not isinstance(statement, str):
-                raise TypeError(
-                    "Statement to stop must be specified by name or Statement object, "
-                    f"got {type(statement)}"
-                )
-            statement_name = statement
-
-        logger.info(f"Stopping statement {statement_name}")
-        patch_ops = [{"op": "replace", "path": "/spec/stopped", "value": True}]
-        response = self._transport.dataplane_request(
-            f"/statements/{statement_name}",
-            method="PATCH",
-            content=json.dumps(patch_ops),
-            headers={"Content-Type": "application/json-patch+json"},
-            status_exceptions={
-                404: lambda _response: StatementNotFoundError(
-                    f"Statement '{statement_name}' not found while stopping",
-                    statement_name=statement_name,
-                )
-            },
-            error_prefix="Error stopping statement",
-        )
-
-        pending_stopped_statement = Statement.from_response(
-            self._row_type_registry, response.json()
-        )
-
-        if wait_for_stopped:
-            return self._wait_for_statement_stopped(pending_stopped_statement, timeout)
-        return pending_stopped_statement
-
-    def _wait_for_statement_stopped(self, statement: Statement, timeout: int) -> Statement:
-        """
-        Refresh-loop until the given statement reaches STOPPED (or another terminal phase).
-
-        The passed-in statement -- typically the PATCH response that accepted the stop -- is
-        evaluated before any re-fetch. The stop transitions the phase server-side asynchronously,
-        so a GET issued immediately would almost certainly report the same non-terminal phase we
-        already hold; we therefore sleep *first* and only fetch once wall-clock time has passed and
-        the server state can actually have advanced. Uses exponential backoff with jitter to avoid
-        hammering the server. A statement that ends in any terminal phase, including one already
-        FAILED before this stop was ever requested (confirmed live, #203: the stop PATCH is
-        accepted unconditionally, echoing back whatever phase the statement already has -- there's
-        no separate "already terminal" rejection to special-case), is returned as success, since
-        the caller's intent -- the statement is no longer running -- is satisfied either way. Only
-        a transition *into* FAILED partway through the wait (observed by a poll after the initial,
-        already-terminal check above has been passed) is treated as a genuine failure to stop
-        cleanly and raises.
-
-        Raises:
-            OperationalError: If the statement transitions to FAILED partway through waiting, or if
-                STOPPED is not reached within the timeout.
-        """
-
-        def raise_if_failed(candidate: Statement) -> None:
-            if candidate.is_failed:
-                raise OperationalError(
-                    f"Statement '{candidate.name}' transitioned to FAILED while stopping: "
-                    f"{candidate.status.get('detail', '')}"
-                )
-
-        # Evaluate the state we already hold first -- any terminal phase, FAILED included, needs
-        # no fetch and is not an error here: it mirrors the Statement-object short-circuit's
-        # "already terminal, nothing to stop" success for a cached terminal statement.
-        if statement.phase.is_terminal:
-            return statement
-
-        def poll(ctx: Context) -> Statement | None:
-            nonlocal statement
-            statement = Statement.from_response(
-                self._row_type_registry, self._get_statement(statement.name, ctx=ctx)
-            )
-            raise_if_failed(statement)
-            return statement if statement.phase.is_terminal else None
-
-        return poll_until(
-            poll,
-            timeout=timeout,
-            immediate=False,
-            on_timeout=lambda: OperationalError(
-                f"Statement '{statement.name}' did not reach STOPPED within {timeout} seconds"
-            ),
-        )
+        return self._statements.stop(statement, wait_for_stopped=wait_for_stopped, timeout=timeout)
 
     @property
     def is_closed(self) -> bool:
@@ -1675,78 +1505,14 @@ class Connection:
             InterfaceError: If properties parameter is invalid, or if statement_labels is invalid,
                             or if compute_pool_id is not a string when provided.
         """
-
-        # Create the statement payload as per Flink SQL API documentation
-        if statement_name is None:
-            statement_name = f"dbapi-{str(uuid.uuid4())}"
-
-        # Validate compute_pool_id type if provided
-        if compute_pool_id is not None and not isinstance(compute_pool_id, str):
-            raise InterfaceError(
-                f"compute_pool_id must be a string, got {type(compute_pool_id).__name__}"
-            )
-
-        # Resolve and merge user properties with system properties
         merged_properties = self._build_statement_properties(properties, execution_mode)
-
-        # Prefer the per-call compute pool over the connection default; either may be absent.
-        # A falsy per-call value (None or "") means "unspecified" -- matching connect()'s
-        # treatment of "" -- so it defers to the connection default rather than overriding it.
-        if compute_pool_id and self.compute_pool_id and compute_pool_id != self.compute_pool_id:
-            # Replacing an actual connection default -- make the swap visible to the caller.
-            logger.info(
-                f"execute_statement(): Overriding connection compute_pool_id"
-                f" '{self.compute_pool_id}' with provided compute_pool_id '{compute_pool_id}'"
-            )
-        resolved_compute_pool_id = compute_pool_id or self.compute_pool_id
-
-        spec: dict[str, Any] = {
-            "statement": statement,
-            "properties": merged_properties,
-            "stopped": False,
-        }
-
-        # Omit the key entirely when no pool is resolved, letting Flink fall back to the
-        # environment+region default compute pool.
-        if resolved_compute_pool_id:
-            spec["compute_pool_id"] = resolved_compute_pool_id
-
-        payload = {
-            "name": statement_name,
-            "organization_id": self.organization_id,
-            "environment_id": self.environment_id,
-            "spec": spec,
-        }
-
-        if statement_labels is not None:
-            if not isinstance(statement_labels, list):
-                raise InterfaceError(
-                    f"statement_labels must be a list of strings, "
-                    f"got {type(statement_labels).__name__}"
-                )
-
-            # Treat empty list as equivalent to None - no labels to add
-            if len(statement_labels) > 0:
-                labels_dict = {}
-                for label in statement_labels:
-                    if not isinstance(label, str):
-                        raise InterfaceError(
-                            f"All statement labels must be strings, got {type(label).__name__}"
-                        )
-
-                    # Guard against user already including the mandatory prefix
-                    if label.startswith(STATEMENT_LABEL_PREFIX):
-                        label_key = label
-                    else:
-                        label_key = f"{STATEMENT_LABEL_PREFIX}{label}"
-
-                    labels_dict[label_key] = "true"
-
-                payload["metadata"] = {"labels": labels_dict}
-
-        # Submit statement using the API
-        res = self._transport.dataplane_request("/statements", method="POST", json=payload)
-        return res.json()
+        return self._statements.execute_raw(
+            statement,
+            merged_properties,
+            name=statement_name,
+            labels=statement_labels,
+            compute_pool_id=compute_pool_id,
+        )
 
     def _get_statement(self, statement_name: str, *, ctx: Context = BACKGROUND) -> dict[str, Any]:
         """
@@ -1766,19 +1532,7 @@ class Connection:
             StatementNotFoundError: If statement does not exist (HTTP 404)
             OperationalError: If other API errors occur
         """
-        try:
-            return self._transport.dataplane_request(
-                f"/statements/{statement_name}", ctx=ctx
-            ).json()
-        except OperationalError as e:
-            # Check if this is a 404 error
-            if e.http_status_code == 404:
-                raise StatementNotFoundError(
-                    f"Statement '{statement_name}' not found: {e}",
-                    statement_name=statement_name,
-                ) from e
-            # Re-raise other operational errors
-            raise
+        return self._statements.get_raw(statement_name, ctx=ctx)
 
     def _get_statement_results(
         self, statement_name: str, next_url: str | None, *, ctx: Context = BACKGROUND
@@ -1801,58 +1555,7 @@ class Connection:
             StatementDeletedError: If the statement has been deleted (404)
             OperationalError: If results retrieval fails for other reasons
         """
-        if next_url is None:
-            next_url = f"/statements/{statement_name}/results"
-
-        try:
-            response = self._transport.dataplane_request(next_url, ctx=ctx).json()
-        except OperationalError as e:
-            # Check if this is a 404 error indicating the statement was deleted
-            if e.http_status_code == 404:
-                raise StatementDeletedError(
-                    f"Statement '{statement_name}' has been deleted", statement_name
-                ) from e
-            raise
-
-        # Check if the response indicates an error (e.g., statement not found)
-        # Some APIs return 200 OK with an error payload instead of proper HTTP status codes
-        if response is None:
-            raise StatementDeletedError(
-                f"Statement '{statement_name}' has been deleted", statement_name
-            )
-
-        # Promote from the pure from-response-json 'data' sub-member list of dicts
-        # to a list of ChangelogRow.
-        data_list = response.get("results", {}).get("data")
-        if data_list is None:
-            # Check if this is an error response indicating the statement was deleted
-            error = response.get("error")
-            if error:
-                error_code = error.get("code")
-                if error_code == 404 or "not found" in str(error).lower():
-                    raise StatementDeletedError(
-                        f"Statement '{statement_name}' has been deleted", statement_name
-                    )
-                raise OperationalError(f"Error fetching results: {error}")
-            # If no error but data is None, treat as deleted statement
-            raise StatementDeletedError(
-                f"Statement '{statement_name}' has been deleted or returned invalid response",
-                statement_name,
-            )
-
-        # Promote to ChangelogRow namedtuples, which include the 'op' field for changelog queries,
-        # defaulting to 0 (INSERT) if not present. If no (new) results are currently available, this
-        # will be an empty list.
-        results: list[ChangelogRow] = [
-            # 'op' may be omitted, in which case we assume 0 (INSERT)
-            ChangelogRow(r.get("op", 0), r["row"])
-            for r in data_list
-        ]
-
-        logger.info(f"got {len(results)} changelog rows for statement {statement_name}")
-        next_url = response.get("metadata", {}).get("next") or None
-
-        return (results, next_url)
+        return self._statements.get_results_page(statement_name, next_url, ctx=ctx)
 
     def _controlplane_request(
         self,
@@ -1889,6 +1592,21 @@ class Connection:
             ctx=ctx,
             **kwargs,
         )
+
+    @property
+    def _statements(self) -> StatementsApi:
+        """The statements API over this connection's Flink gateway, composed on first use (the
+        organization id and endpoint are settled by then). `compute_pool_id` is handed over as a
+        callable because it is a public mutable attribute, read at each submission."""
+        if self._statements_api is None:
+            self._statements_api = StatementsApi(
+                self._transport.dataplane_request,
+                organization_id=self.organization_id,
+                environment_id=self.environment_id,
+                default_compute_pool_id=lambda: self.compute_pool_id,
+                row_type_registry=self._row_type_registry,
+            )
+        return self._statements_api
 
     def get_artifacts_api(self) -> ArtifactsApi:
         """Return the ArtifactsApi for this connection's cloud/region/environment, composing it
