@@ -22,11 +22,11 @@ DictChangelog = StrAnyDict | ChangeloggedRow[StrAnyDict]
 
 def test_default_and_snapshot_cursors(mock_connection: Connection) -> None:
     c = mock_connection
-    assert_type(c.cursor(), Cursor[StatementResultTuple])
-    assert_type(c.cursor(as_dict=False), Cursor[StatementResultTuple])
-    assert_type(c.cursor(mode=ExecutionMode.SNAPSHOT), Cursor[StatementResultTuple])
-    assert_type(c.cursor(as_dict=True), Cursor[StrAnyDict])
-    assert_type(c.cursor(as_dict=True, mode=ExecutionMode.SNAPSHOT), Cursor[StrAnyDict])
+    assert_type(c.cursor(), Cursor[TupleChangelog])
+    assert_type(c.cursor(as_dict=False), Cursor[TupleChangelog])
+    assert_type(c.cursor(mode=ExecutionMode.SNAPSHOT), Cursor[TupleChangelog])
+    assert_type(c.cursor(as_dict=True), Cursor[DictChangelog])
+    assert_type(c.cursor(as_dict=True, mode=ExecutionMode.SNAPSHOT), Cursor[DictChangelog])
     assert not c.cursor().as_dict
     assert c.cursor(as_dict=True).as_dict
     assert not c.cursor().is_streaming
@@ -52,9 +52,9 @@ def test_ddl_cursors_yield_no_rows(mock_connection: Connection) -> None:
 def test_closing_cursors(mock_connection: Connection) -> None:
     c = mock_connection
     with c.closing_cursor() as cur:
-        assert_type(cur, Cursor[StatementResultTuple])
+        assert_type(cur, Cursor[TupleChangelog])
     with c.closing_cursor(as_dict=True) as cur_d:
-        assert_type(cur_d, Cursor[StrAnyDict])
+        assert_type(cur_d, Cursor[DictChangelog])
     with c.closing_cursor(mode=ExecutionMode.STREAMING_QUERY) as cur_s:
         assert_type(cur_s, Cursor[TupleChangelog])
     with c.closing_cursor(as_dict=True, mode=ExecutionMode.STREAMING_QUERY) as cur_sd:
@@ -84,15 +84,16 @@ def test_non_literal_arguments_fall_back_to_the_wide_union(mock_connection: Conn
 def _fetch_typing(c: Connection) -> None:
     """Type-checked only, never called: fetching needs an executed statement."""
     cur = c.cursor()
-    assert_type(cur.fetchone(), StatementResultTuple | None)
-    assert_type(cur.fetchmany(), list[StatementResultTuple])
-    assert_type(cur.fetchall(), list[StatementResultTuple])
+    assert_type(cur.fetchone(), TupleChangelog | None)
+    assert_type(cur.fetchmany(), list[TupleChangelog])
+    assert_type(cur.fetchall(), list[TupleChangelog])
     for row in cur:
-        assert_type(row, StatementResultTuple)
-    for _first, _second, _third in cur.fetchall():  # a plain tuple row unpacks
-        pass
+        assert_type(row, TupleChangelog)
+        # A non-append-only snapshot yields changelog rows too, so narrow before unpacking.
+        if not isinstance(row, ChangeloggedRow):
+            assert_type(row, StatementResultTuple)
 
-    assert_type(c.cursor(as_dict=True).fetchone(), StrAnyDict | None)
+    assert_type(c.cursor(as_dict=True).fetchone(), DictChangelog | None)
     assert_type(c.cursor(mode=ExecutionMode.SNAPSHOT_DDL).fetchone(), None)
     assert_type(c.cursor(mode=ExecutionMode.SNAPSHOT_DDL).fetchall(), list[Never])
 
@@ -104,12 +105,12 @@ def _fetch_typing(c: Connection) -> None:
     wants_wide(c.streaming_cursor(as_dict=True))
     wants_wide(c.cursor(mode=ExecutionMode.SNAPSHOT_DDL))
 
-    # isinstance() narrows a streaming row to a changelog row, and out of it.
-    streaming_row = c.streaming_cursor().fetchone()
-    if isinstance(streaming_row, ChangeloggedRow):
-        assert_type(streaming_row.row, StatementResultTuple)
-    elif streaming_row is not None:
-        assert_type(streaming_row, StatementResultTuple)
+    # isinstance() narrows a row to a changelog row, and out of it (snapshot or streaming alike).
+    for fetched in (c.cursor().fetchone(), c.streaming_cursor().fetchone()):
+        if isinstance(fetched, ChangeloggedRow):
+            assert_type(fetched.row, StatementResultTuple)
+        elif fetched is not None:
+            assert_type(fetched, StatementResultTuple)
 
 
 def _row_alias_typing() -> None:

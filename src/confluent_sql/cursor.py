@@ -110,13 +110,16 @@ class Cursor(Generic[RowT_co]):
     (`cursor()`, `streaming_cursor()` and their `closing_` variants), which are overloaded on
     literal `as_dict` / `mode` arguments:
 
-    - snapshot, `as_dict=False` (default): `Cursor[StatementResultTuple]`
-    - snapshot, `as_dict=True`: `Cursor[StrAnyDict]`
-    - streaming query: `Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]]`,
-      or the `StrAnyDict` equivalent for `as_dict=True` (whether a given statement is append-only
-      is only known after `execute()`, so it is not part of the type)
+    - snapshot or streaming query, `as_dict=False` (default):
+      `Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]]`
+    - snapshot or streaming query, `as_dict=True`:
+      `Cursor[StrAnyDict | ChangeloggedRow[StrAnyDict]]`
     - DDL modes: `Cursor[Never]` (they yield no rows)
     - non-literal `as_dict` / `mode`: `Cursor[ResultRow]`, the wide fallback
+
+    Whether a statement is append-only is only known after `execute()`, and a non-append-only
+    snapshot (e.g. an aggregation) yields `ChangeloggedRow` too, so it is not part of the type;
+    narrow a row with `isinstance(row, ChangeloggedRow)`.
 
     A bare `Cursor` annotation means `Cursor[Any]`; annotate `Cursor[ResultRow]` for the wide form.
     """
