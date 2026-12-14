@@ -6,18 +6,20 @@ runtime they are no-ops. Anything that would need an executed statement (the fet
 overload drifting from what the implementation really builds.
 """
 
-from typing import Never, assert_type
+from typing import Any, Never, assert_type
 
 import pytest
 
 from confluent_sql import ChangeloggedRow, Cursor, ExecutionMode, Op
 from confluent_sql.connection import Connection
-from confluent_sql.cursor import ResultRow
+from confluent_sql.cursor import ResultRow, is_append_only
+from confluent_sql.exceptions import InterfaceError
 from confluent_sql.result_readers import StatementResultTuple
 from confluent_sql.types import StrAnyDict
 
 TupleChangelog = StatementResultTuple | ChangeloggedRow[StatementResultTuple]
 DictChangelog = StrAnyDict | ChangeloggedRow[StrAnyDict]
+AnyRowTuple = tuple[Any, ...]
 
 
 def test_default_and_snapshot_cursors(mock_connection: Connection) -> None:
@@ -111,6 +113,78 @@ def _fetch_typing(c: Connection) -> None:
             assert_type(fetched.row, StatementResultTuple)
         elif fetched is not None:
             assert_type(fetched, StatementResultTuple)
+
+
+def _is_append_only_typing(c: Connection) -> None:
+    """Type-checked only: inside the guard the changelog arm is gone and the elements are `Any`."""
+    cur = c.cursor()
+    if is_append_only(cur):
+        assert_type(cur, Cursor[AnyRowTuple])
+        assert_type(cur.fetchall(), list[AnyRowTuple])
+        for row in cur:
+            assert_type(row, AnyRowTuple)
+            first, second = row
+            assert_type(first, Any)
+            assert_type(second, Any)
+    else:
+        # A TypeGuard does not narrow the negative branch.
+        assert_type(cur, Cursor[TupleChangelog])
+
+    cur_d = c.cursor(as_dict=True)
+    if is_append_only(cur_d):
+        assert_type(cur_d, Cursor[StrAnyDict])
+        assert_type(cur_d.fetchone(), StrAnyDict | None)
+
+    cur_s = c.streaming_cursor()
+    if is_append_only(cur_s):
+        assert_type(cur_s, Cursor[AnyRowTuple])
+
+    # Early-exit form: the narrowing persists after the guard.
+    cur_e = c.cursor()
+    if not is_append_only(cur_e):
+        return
+    assert_type(cur_e.fetchall(), list[AnyRowTuple])
+
+
+def _is_append_only_wide_typing(c: Connection, as_dict: bool, wide: Cursor[ResultRow]) -> None:
+    """Type-checked only: the wide cursor (non-literal args, or a bare `Cursor`) is accepted too."""
+    cur = c.cursor(as_dict=as_dict)
+    if is_append_only(cur):
+        assert_type(cur, Cursor[AnyRowTuple | StrAnyDict])
+        assert_type(cur.fetchall(), list[AnyRowTuple | StrAnyDict])
+    if is_append_only(wide):
+        assert_type(wide, Cursor[AnyRowTuple | StrAnyDict])
+
+
+def test_is_append_only_wide_typing_helper_is_only_type_checked() -> None:
+    assert callable(_is_append_only_wide_typing)
+
+
+def test_is_append_only_typing_helper_is_only_type_checked() -> None:
+    assert callable(_is_append_only_typing)
+
+
+def test_bare_cursor_annotation_means_the_wide_row_union() -> None:
+    """The TypeVar default: a bare `Cursor` is `Cursor[ResultRow]`, not `Cursor[Any]`."""
+
+    def takes_bare(cursor: Cursor) -> None:
+        assert_type(cursor, Cursor[ResultRow])
+        assert_type(cursor.fetchone(), ResultRow | None)
+
+    assert callable(takes_bare)
+
+
+def test_is_append_only_true_for_append_only_statement(cursor_with_statement_factory) -> None:
+    assert is_append_only(cursor_with_statement_factory(is_append_only=True))
+
+
+def test_is_append_only_false_for_changelog_statement(cursor_with_statement_factory) -> None:
+    assert not is_append_only(cursor_with_statement_factory(is_append_only=False))
+
+
+def test_is_append_only_before_execute_raises(mock_connection: Connection) -> None:
+    with pytest.raises(InterfaceError, match="No statement has been executed"):
+        is_append_only(mock_connection.cursor())
 
 
 def _row_alias_typing() -> None:

@@ -25,7 +25,7 @@ from .connectors import (
     ConnectorStatus,
     TaskStatus,
 )
-from .cursor import Cursor, ResultRow
+from .cursor import Cursor, ResultRow, is_append_only
 from .exceptions import (
     AmbiguousClusterError,
     AmbiguousOrganizationError,
@@ -108,6 +108,7 @@ __all__ = [
     "ChangeloggedRow",
     "ResultRow",
     "StatementResultTuple",
+    "is_append_only",
     "ChangelogCompressor",
     "Warning",
     "Error",
