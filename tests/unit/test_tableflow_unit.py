@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+from typing import assert_type
 
 import pytest
 
@@ -13,6 +15,7 @@ from confluent_sql.tableflow import (
     FailingTableFormat,
     GcsStorage,
     ManagedStorage,
+    TableflowApi,
     TableflowErrorHandlingLog,
     TableflowErrorHandlingSkip,
     TableflowErrorHandlingSuspend,
@@ -35,6 +38,18 @@ class TestTableFormatStringSemantics:
         assert f"{TableFormat.DELTA}" == "DELTA"
 
 
+def _table_formats_typing(api: TableflowApi) -> None:
+    """Type-checked only, never called: str members are statically valid, result is the enum."""
+    assert_type(normalize_table_formats(["ICEBERG", "DELTA"]), list[TableFormat])
+    assert_type(normalize_table_formats("ICEBERG"), list[TableFormat])
+    api.enable("t", table_formats=["ICEBERG"], storage=ManagedStorage())
+    api.update("t", table_formats=["ICEBERG", TableFormat.DELTA])
+
+
+def test_table_formats_typing_helper_is_only_type_checked() -> None:
+    assert callable(_table_formats_typing)
+
+
 class TestNormalizeTableFormats:
     """The `table_formats` argument accepts a single TableFormat or a collection of them."""
 
@@ -44,12 +59,28 @@ class TestNormalizeTableFormats:
     def test_bare_string_treated_as_singleton(self) -> None:
         # A plain str (not a TableFormat instance) is iterable; it must be handled as one format,
         # not split into characters.
-        assert normalize_table_formats("ICEBERG") == ["ICEBERG"]  # type: ignore[arg-type]
+        assert normalize_table_formats("ICEBERG") == ["ICEBERG"]
 
     def test_bare_unknown_string_error_names_whole_string(self) -> None:
         # The error must blame the whole string ("ICEBURG"), not a stray character from splitting.
         with pytest.raises(InterfaceError, match="ICEBURG"):
-            normalize_table_formats("ICEBURG")  # type: ignore[arg-type]
+            normalize_table_formats("ICEBURG")
+
+    def test_returns_enum_members(self) -> None:
+        result = normalize_table_formats(["DELTA", "ICEBERG"])
+        assert result == [TableFormat.ICEBERG, TableFormat.DELTA]
+        assert all(isinstance(fmt, TableFormat) for fmt in result)
+
+    def test_normalized_output_json_encodes_to_plain_strings(self) -> None:
+        payload = build_create_payload(
+            table_name="orders",
+            table_formats=normalize_table_formats("ICEBERG"),
+            storage=ManagedStorage(),
+            config=None,
+            environment_id="env-1",
+            kafka_cluster_id="lkc-1",
+        )
+        assert json.dumps(payload["spec"]["table_formats"]) == '["ICEBERG"]'
 
     def test_single_element_collection(self) -> None:
         assert normalize_table_formats([TableFormat.DELTA]) == ["DELTA"]
@@ -71,7 +102,7 @@ class TestNormalizeTableFormats:
 
     def test_unknown_format_raises(self) -> None:
         with pytest.raises(InterfaceError, match="unknown table format"):
-            normalize_table_formats(["ICEBURG"])  # type: ignore[list-item]
+            normalize_table_formats(["ICEBURG"])
 
 
 class TestTableflowPhase:

@@ -11,7 +11,12 @@ dynamic = ["version"]
 description = "DB-API v2 compliant driver for Confluent Cloud Flink SQL"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["httpx>=0.23.0,<0.29.0"]
+dependencies = [
+    "httpx>=0.23.0,<0.29.0",
+    # TODO(python-3.13-floor): remove this line once requires-python is >=3.13 (PEP 696 TypeVar
+    # defaults are native then); see the matching TODO in src/confluent_sql/cursor.py.
+    "typing_extensions>=4.10.0; python_version < '3.13'",
+]
 platforms = ["any"]
 maintainers = [{ name = "Confluent", email = "support@confluent.io" }]
 license = { file = "LICENSE.txt" }
