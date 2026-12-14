@@ -25,7 +25,7 @@ from .connectors import (
     ConnectorStatus,
     TaskStatus,
 )
-from .cursor import Cursor
+from .cursor import Cursor, ResultRow, is_append_only
 from .exceptions import (
     AmbiguousClusterError,
     AmbiguousOrganizationError,
@@ -60,7 +60,7 @@ from .exceptions import (
 )
 from .execution_mode import ExecutionMode
 from .oauth import discard_login as oauth_discard_login
-from .result_readers import ChangeloggedRow
+from .result_readers import ChangeloggedRow, StatementResultTuple
 from .statement import HIDDEN_LABEL, Op, StatementWarning, WarningSeverity
 from .statement_properties import (
     Property,
@@ -106,6 +106,9 @@ __all__ = [
     "ExecutionMode",
     "Op",
     "ChangeloggedRow",
+    "ResultRow",
+    "StatementResultTuple",
+    "is_append_only",
     "ChangelogCompressor",
     "Warning",
     "Error",

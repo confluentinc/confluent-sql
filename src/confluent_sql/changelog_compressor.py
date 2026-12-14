@@ -40,12 +40,14 @@ from .result_readers import ChangeloggedRow, ResultTupleOrDict
 from .statement import Op, Schema, Statement
 
 if TYPE_CHECKING:
-    from .cursor import Cursor
+    from .cursor import Cursor, ResultRow
 
 logger = logging.getLogger(__name__)
 
 
-def create_changelog_compressor(cursor: Cursor, statement: Statement) -> ChangelogCompressor:
+def create_changelog_compressor(
+    cursor: Cursor[ResultRow], statement: Statement
+) -> ChangelogCompressor:
     """Factory function to create the appropriate changelog compressor.
 
     This function determines which concrete compressor class to instantiate based on
@@ -85,7 +87,7 @@ class ChangelogCompressor(abc.ABC):
     that changes over time based on INSERT, UPDATE_BEFORE/AFTER, and DELETE operations.
     """
 
-    _cursor: Cursor
+    _cursor: Cursor[ResultRow]
     """The cursor to fetch changelog data from."""
 
     _statement: Statement
@@ -97,7 +99,7 @@ class ChangelogCompressor(abc.ABC):
     _schema: Schema
     """The schema of the result set."""
 
-    def __init__(self, cursor: Cursor, statement: Statement):
+    def __init__(self, cursor: Cursor[ResultRow], statement: Statement):
         """Initialize the compressor with a cursor and statement.
 
         Args:
@@ -355,7 +357,7 @@ class UpsertColumnsCompressor(ChangelogCompressor):
     _rows_by_key: dict[tuple, ResultTupleOrDict]
     """Dictionary mapping key tuples to row data. Dict maintains insertion order in Python 3.7+."""
 
-    def __init__(self, cursor: Cursor, statement: Statement):
+    def __init__(self, cursor: Cursor[ResultRow], statement: Statement):
         """Initialize the compressor with upsert column indices.
 
         Args:
@@ -470,7 +472,7 @@ class NoUpsertColumnsCompressor(ChangelogCompressor):
     matching. Not a stable per-row order: an update's new spelling is appended anew, not
     repositioned at its old spelling's spot."""
 
-    def __init__(self, cursor: Cursor, statement: Statement):
+    def __init__(self, cursor: Cursor[ResultRow], statement: Statement):
         """Initialize the compressor.
 
         Args:

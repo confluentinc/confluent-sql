@@ -659,19 +659,24 @@ class AppendOnlyResultReader(ResultReader[ResultTupleOrDict]):
         self._results.append(decoded)
 
 
-class ChangeloggedRow(NamedTuple):
+RowT_co = TypeVar("RowT_co", covariant=True, bound=ResultTupleOrDict)
+"""The row payload of a `ChangeloggedRow`: a tuple, a dict, or (bound, not constrained) either.
+Covariant because the (NamedTuple) field is read-only: a narrower payload type stays usable."""
+
+
+class ChangeloggedRow(NamedTuple, Generic[RowT_co]):
     """Changelog operation and corresponding row data after type conversion from Results API JSON
     to Python types. Returned by cursors using ChangelogEventReader for non-append-only statements.
     """
 
     op: Op
     """The changelog operation type."""
-    row: ResultTupleOrDict
+    row: RowT_co
     """The row data as either a tuple or dict based on the `as_dict` flag, after type conversion
     from Results API JSON to Python types."""
 
 
-class ChangelogEventReader(ResultReader[ChangeloggedRow]):
+class ChangelogEventReader(ResultReader[ChangeloggedRow[ResultTupleOrDict]]):
     """Non-append-only changelog event reader implementation.
 
     Returns changelog results as `ChangeloggedRow` namedtuples containing both the operation

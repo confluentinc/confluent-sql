@@ -8,9 +8,24 @@ retrieving results from Confluent SQL services.
 from __future__ import annotations
 
 import logging
+import sys
 import warnings
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeGuard, overload
+
+# TODO(python-3.13-floor): `typing.TypeVar` only accepts `default=` (PEP 696) from Python 3.13, so
+# until our minimum Python is 3.13 we take `TypeVar` from `typing_extensions`, a dependency declared
+# in pyproject.toml for `python_version < '3.13'` only. When `requires-python` rises to >=3.13:
+#   1. Replace this whole if/else with `from typing import TypeVar` (add it to the `typing`
+#      import above), and drop the `import sys` if nothing else uses it.
+#   2. Delete the `typing_extensions` line from `dependencies` in pyproject.toml, and re-lock.
+#   3. Note the dependency's removal under "Removed" in that release's changelog section (leave the
+#      0.11 "Added" entry alone; released changelog history is not rewritten).
+# Find every site with: grep -rn "python-3.13-floor" src pyproject.toml
+if sys.version_info >= (3, 13):
+    from typing import TypeVar
+else:
+    from typing_extensions import TypeVar
 
 from .changelog_compressor import ChangelogCompressor, create_changelog_compressor
 from .context import Context
@@ -30,23 +45,33 @@ from .result_readers import (
     FetchMetrics,
     ResultReader,
     ResultTupleOrDict,
+    StatementResultTuple,
 )
 from .statement import Statement, StatementWarning
 from .statement_properties import Property, StatementProperties, validate_properties_dict
-from .types import PropertiesDict, convert_statement_parameters
+from .types import PropertiesDict, StrAnyDict, convert_statement_parameters
 
 if TYPE_CHECKING:
     from .connection import Connection
 
 logger = logging.getLogger(__name__)
 
-ResultRow: TypeAlias = ResultTupleOrDict | ChangeloggedRow
+ResultRow: TypeAlias = (
+    ResultTupleOrDict
+    | ChangeloggedRow[StatementResultTuple]
+    | ChangeloggedRow[StrAnyDict]
+    | ChangeloggedRow[ResultTupleOrDict]
+)
 """A single row of results returned from a cursor fetch or iteration.
 Can be a dict or tuple depending on cursor configuration and statement schema, or a ChangeloggedRow
 containing the changelog operation and a dict or tuple if the statement is not append-only."""
 
 
-class Cursor:
+RowT_co = TypeVar("RowT_co", covariant=True, bound=ResultRow, default=ResultRow)
+"""The type of row a `Cursor` yields."""
+
+
+class Cursor(Generic[RowT_co]):
     """
     A cursor for executing SQL statements and retrieving results.
 
@@ -92,6 +117,29 @@ class Cursor:
         else:
             # Results are plain tuples or dicts
             row = cursor.fetchone()  # tuple or dict based on cursor.as_dict
+
+    Typing
+    ------
+    The class is `Cursor[RowT_co]`, where the type parameter is what `fetchone()`, `fetchmany()`,
+    `fetchall()` and iteration yield. Get a precisely typed cursor from the `Connection` factories
+    (`cursor()`, `streaming_cursor()` and their `closing_` variants), which are overloaded on
+    literal `as_dict` / `mode` arguments:
+
+    - snapshot or streaming query, `as_dict=False` (default):
+      `Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]]`
+    - snapshot or streaming query, `as_dict=True`:
+      `Cursor[StrAnyDict | ChangeloggedRow[StrAnyDict]]`
+    - DDL modes: `Cursor[Never]` (they yield no rows)
+    - non-literal `as_dict` / `mode`: `Cursor[ResultRow]`, the wide fallback
+
+    Whether a statement is append-only is only known after `execute()`, and a non-append-only
+    snapshot (e.g. an aggregation) yields `ChangeloggedRow` too, so it is not part of the type;
+    after `execute()`, narrow the cursor with `is_append_only(cursor)` (plain rows from then on),
+    or a single row with `isinstance(row, ChangeloggedRow)`.
+
+    The type parameter defaults to `ResultRow`, so a bare `Cursor` annotation means the wide
+    `Cursor[ResultRow]`: rows are still type-checked, just as the full union of row shapes. Use
+    `is_append_only(cursor)` to narrow it to plain rows.
     """
 
     def __init__(
@@ -319,7 +367,7 @@ class Cursor:
 
         return self._result_reader
 
-    def fetchone(self) -> ResultRow | None:
+    def fetchone(self) -> RowT_co | None:
         """
         Fetch the next row of a query result set.
 
@@ -391,7 +439,7 @@ class Cursor:
 
         return self._get_result_reader().fetchone()
 
-    def fetchmany(self, size: int | None = None) -> list[ResultRow]:
+    def fetchmany(self, size: int | None = None) -> list[RowT_co]:
         """
         Fetch up to 'size' rows from the query result set.
 
@@ -451,7 +499,7 @@ class Cursor:
 
         return self._get_result_reader().fetchmany(size if size is not None else self.arraysize)
 
-    def fetchall(self) -> list[ResultRow]:
+    def fetchall(self) -> list[RowT_co]:
         """
         Fetch all remaining rows of a query result, blocking until complete.
 
@@ -478,13 +526,13 @@ class Cursor:
 
         return self._get_result_reader().fetchall()
 
-    def __iter__(self) -> Iterator[ResultRow]:
+    def __iter__(self) -> Iterator[RowT_co]:
         """Return the cursor as an iterator, so that our __next__ can ensure .close() checks."""
         self._raise_if_closed()
         self._raise_if_ddl_mode()
         return self
 
-    def __next__(self) -> ResultRow:
+    def __next__(self) -> RowT_co:
         """Defer to the result reader's iterator after proving
         the cursor is not yet closed."""
         self._raise_if_closed()
@@ -967,3 +1015,60 @@ class Cursor:
             raise ProgrammingError(f"Error interpolating parameters into statement: {e}") from e
 
         return interpolated_statement
+
+
+@overload
+def is_append_only(
+    cursor: Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]],
+) -> TypeGuard[Cursor[tuple[Any, ...]]]: ...
+@overload
+def is_append_only(
+    cursor: Cursor[StrAnyDict | ChangeloggedRow[StrAnyDict]],
+) -> TypeGuard[Cursor[StrAnyDict]]: ...
+@overload
+def is_append_only(
+    cursor: Cursor[ResultRow],
+) -> TypeGuard[Cursor[tuple[Any, ...] | StrAnyDict]]: ...
+def is_append_only(cursor: Cursor[Any]) -> bool:
+    """
+    Narrow an executed query cursor to one that yields plain rows, never `ChangeloggedRow`.
+
+    Whether a statement is append-only is decided by the server, so it is only known once
+    `execute()` has run, and the `Connection` cursor factories therefore type query cursors as
+    `Cursor[Row | ChangeloggedRow[Row]]`. After `execute()`, this tells a type checker (and you)
+    which it is. Inside the `if`, `fetchone()`, `fetchall()` and iteration yield plain rows:
+    `dict[str, Any]` for an `as_dict=True` cursor, and `tuple[Any, ...]` otherwise. A cursor of the
+    wide `Cursor[ResultRow]` type (a bare `Cursor` annotation, or non-literal `as_dict` / `mode`
+    arguments to the factory) narrows to `Cursor[tuple[Any, ...] | dict[str, Any]]`.
+
+    The tuple elements become `Any` here, like the dict values, and like the rows of most DB-API
+    drivers: before this check the precise `SupportedPythonTypes` elements are what keep plain rows
+    and `ChangeloggedRow` distinguishable to a type checker, and once you have committed to plain
+    rows there is nothing left to distinguish, so unpacking `for a, b in cursor.fetchall()` needs
+    no per-column narrowing. Narrow a column yourself (`isinstance`) where you need its type.
+
+    This is a `TypeGuard`, not a `TypeIs`: there is no narrowing in the `else` branch, and
+    `tuple[Any, ...]` cannot statically exclude a `ChangeloggedRow`, which is structurally a
+    2-tuple. The exclusion is carried by this runtime check, not by the type.
+
+    The narrowing describes the statement executed *now*: a later `execute()` on the same cursor may
+    run a non-append-only statement, so test again after each `execute()`.
+
+    Args:
+        cursor: A cursor on which a statement has been executed.
+
+    Returns:
+        True if the statement's results are plain rows, False if they are `ChangeloggedRow`.
+
+    Raises:
+        InterfaceError: If no statement has been executed on the cursor yet.
+
+    Example:
+        cursor = connection.cursor()
+        cursor.execute("SELECT a, b FROM t")
+        if not is_append_only(cursor):
+            raise RuntimeError("expected a plain SELECT")
+        for a, b in cursor.fetchall():
+            ...
+    """
+    return cursor.statement.is_append_only
