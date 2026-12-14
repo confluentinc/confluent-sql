@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import warnings
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
 
 from .changelog_compressor import ChangelogCompressor, create_changelog_compressor
 from .context import Context
@@ -30,23 +30,33 @@ from .result_readers import (
     FetchMetrics,
     ResultReader,
     ResultTupleOrDict,
+    StatementResultTuple,
 )
 from .statement import Statement, StatementWarning
 from .statement_properties import Property, StatementProperties, validate_properties_dict
-from .types import PropertiesDict, convert_statement_parameters
+from .types import PropertiesDict, StrAnyDict, convert_statement_parameters
 
 if TYPE_CHECKING:
     from .connection import Connection
 
 logger = logging.getLogger(__name__)
 
-ResultRow: TypeAlias = ResultTupleOrDict | ChangeloggedRow
+ResultRow: TypeAlias = (
+    ResultTupleOrDict
+    | ChangeloggedRow[StatementResultTuple]
+    | ChangeloggedRow[StrAnyDict]
+    | ChangeloggedRow[ResultTupleOrDict]
+)
 """A single row of results returned from a cursor fetch or iteration.
 Can be a dict or tuple depending on cursor configuration and statement schema, or a ChangeloggedRow
 containing the changelog operation and a dict or tuple if the statement is not append-only."""
 
 
-class Cursor:
+RowT_co = TypeVar("RowT_co", covariant=True, bound=ResultRow)
+"""The type of row a `Cursor` yields."""
+
+
+class Cursor(Generic[RowT_co]):
     """
     A cursor for executing SQL statements and retrieving results.
 
@@ -92,6 +102,26 @@ class Cursor:
         else:
             # Results are plain tuples or dicts
             row = cursor.fetchone()  # tuple or dict based on cursor.as_dict
+
+    Typing
+    ------
+    The class is `Cursor[RowT_co]`, where the type parameter is what `fetchone()`, `fetchmany()`,
+    `fetchall()` and iteration yield. Get a precisely typed cursor from the `Connection` factories
+    (`cursor()`, `streaming_cursor()` and their `closing_` variants), which are overloaded on
+    literal `as_dict` / `mode` arguments:
+
+    - snapshot or streaming query, `as_dict=False` (default):
+      `Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]]`
+    - snapshot or streaming query, `as_dict=True`:
+      `Cursor[StrAnyDict | ChangeloggedRow[StrAnyDict]]`
+    - DDL modes: `Cursor[Never]` (they yield no rows)
+    - non-literal `as_dict` / `mode`: `Cursor[ResultRow]`, the wide fallback
+
+    Whether a statement is append-only is only known after `execute()`, and a non-append-only
+    snapshot (e.g. an aggregation) yields `ChangeloggedRow` too, so it is not part of the type;
+    narrow a row with `isinstance(row, ChangeloggedRow)`.
+
+    A bare `Cursor` annotation means `Cursor[Any]`; annotate `Cursor[ResultRow]` for the wide form.
     """
 
     def __init__(
@@ -319,7 +349,7 @@ class Cursor:
 
         return self._result_reader
 
-    def fetchone(self) -> ResultRow | None:
+    def fetchone(self) -> RowT_co | None:
         """
         Fetch the next row of a query result set.
 
@@ -391,7 +421,7 @@ class Cursor:
 
         return self._get_result_reader().fetchone()
 
-    def fetchmany(self, size: int | None = None) -> list[ResultRow]:
+    def fetchmany(self, size: int | None = None) -> list[RowT_co]:
         """
         Fetch up to 'size' rows from the query result set.
 
@@ -451,7 +481,7 @@ class Cursor:
 
         return self._get_result_reader().fetchmany(size if size is not None else self.arraysize)
 
-    def fetchall(self) -> list[ResultRow]:
+    def fetchall(self) -> list[RowT_co]:
         """
         Fetch all remaining rows of a query result, blocking until complete.
 
@@ -478,13 +508,13 @@ class Cursor:
 
         return self._get_result_reader().fetchall()
 
-    def __iter__(self) -> Iterator[ResultRow]:
+    def __iter__(self) -> Iterator[RowT_co]:
         """Return the cursor as an iterator, so that our __next__ can ensure .close() checks."""
         self._raise_if_closed()
         self._raise_if_ddl_mode()
         return self
 
-    def __next__(self) -> ResultRow:
+    def __next__(self) -> RowT_co:
         """Defer to the result reader's iterator after proving
         the cursor is not yet closed."""
         self._raise_if_closed()

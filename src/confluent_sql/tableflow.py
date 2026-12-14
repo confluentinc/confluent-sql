@@ -15,7 +15,7 @@ surface, so `connection` imports `tableflow` and never the reverse.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import ClassVar
@@ -95,17 +95,19 @@ def table_format_from_spec(value: object) -> TableFormat:
 
 
 def normalize_table_formats(
-    table_formats: TableFormat | str | Collection[TableFormat],
-) -> list[str]:
+    table_formats: TableFormat | str | Collection[TableFormat | str],
+) -> list[TableFormat]:
     """Normalize the `TableflowApi.enable`/`update` `table_formats` argument to the wire
     array.
 
-    Accepts a single `TableFormat` (convenience for the common one-format case) or any collection
-    of them, and orders the result canonically by `TableFormat` declaration order so the request
-    body is deterministic. Any `str` -- including a `TableFormat` (a `str` subclass) or a bare
-    `"ICEBERG"` -- is treated as the single-format case; a `str` is iterable, so failing to special
-    case it would split it into characters. Duplicates are rejected rather than silently collapsed:
-    a repeated format is a caller mistake, not an intent to enable it twice.
+    Accepts a single `TableFormat` or `str` (convenience for the common one-format case) or any
+    collection of `TableFormat` and/or `str` members, and returns them as a `list[TableFormat]`
+    ordered canonically by `TableFormat` declaration order so the request body is deterministic
+    (`TableFormat` is a `StrEnum`, so it JSON-encodes to the plain wire strings). Any `str` --
+    including a `TableFormat` (a `str` subclass) or a bare `"ICEBERG"` -- is treated as the
+    single-format case; a `str` is iterable, so failing to special case it would split it into
+    characters. Duplicates are rejected rather than silently collapsed: a repeated format is a
+    caller mistake, not an intent to enable it twice.
 
     Raises:
         InterfaceError: If no formats are given (the API requires at least one), a value does not
@@ -129,7 +131,7 @@ def normalize_table_formats(
         raise InterfaceError(
             f"table_formats contains duplicate formats: {', '.join(sorted(duplicates))}"
         )
-    return [fmt.value for fmt in TableFormat if fmt in chosen]
+    return [fmt for fmt in TableFormat if fmt in chosen]
 
 
 class TableflowPhase(ExtensibleEnum):
@@ -416,7 +418,7 @@ class TableflowTopicConfig:
 def build_create_payload(
     *,
     table_name: str,
-    table_formats: list[str],
+    table_formats: Sequence[str],
     storage: TableflowStorage,
     config: TableflowTopicConfig | None,
     environment_id: str,
@@ -425,8 +427,8 @@ def build_create_payload(
     """Assemble the `POST /tableflow/v1/tableflow-topics` request body.
 
     `table_name` is the Flink table, which is the backing Kafka topic name, which is
-    `spec.display_name`. `table_formats` is the wire array from `normalize_table_formats`. An
-    empty config is omitted entirely.
+    `spec.display_name`. `table_formats` is the wire array of format names (from
+    `normalize_table_formats`). An empty config is omitted entirely.
     """
     spec: StrAnyDict = {
         Fields.DISPLAY_NAME: table_name,
@@ -444,7 +446,7 @@ def build_create_payload(
 
 def build_update_payload(
     *,
-    table_formats: list[str] | None,
+    table_formats: Sequence[str] | None,
     config_spec: StrAnyDict | None,
     environment_id: str,
     kafka_cluster_id: str,
@@ -623,7 +625,7 @@ class TableflowApi:
         self,
         table_name: str,
         *,
-        table_formats: TableFormat | str | Collection[TableFormat],
+        table_formats: TableFormat | str | Collection[TableFormat | str],
         storage: TableflowStorage,
         config: TableflowTopicConfig | None = None,
         wait_for_running: bool = True,
@@ -726,7 +728,7 @@ class TableflowApi:
         self,
         table_name: str,
         *,
-        table_formats: TableFormat | str | Collection[TableFormat] | None = None,
+        table_formats: TableFormat | str | Collection[TableFormat | str] | None = None,
         config: TableflowTopicConfig | None = None,
         wait_for_running: bool = True,
         timeout: float = 300,
