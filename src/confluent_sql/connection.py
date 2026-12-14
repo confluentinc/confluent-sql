@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Literal
+from typing import Any, Literal, Never, overload
 from urllib.parse import quote
 
 import httpx
@@ -28,7 +28,7 @@ from .credentials import (
     ControlPlaneSurface,
     resolve_oauth_config,
 )
-from .cursor import Cursor
+from .cursor import Cursor, ResultRow
 from .exceptions import (
     AmbiguousClusterError,
     AmbiguousOrganizationError,
@@ -42,6 +42,7 @@ from .execution_mode import ExecutionMode
 from .oauth.config import CCloudOAuthConfig
 from .oauth.holder import ProviderFactory, acquire
 from .oauth.provider import CCloudOAuth, OAuthMetrics, OAuthProvider
+from .result_readers import ChangeloggedRow, StatementResultTuple
 from .service_client import (
     StatusExceptions,
 )
@@ -55,7 +56,7 @@ from .statement_properties import (
 from .statements_api import StatementsApi
 from .tableflow import TableflowApi
 from .transport import ConnectionTransport, flink_endpoint_for, resolve_flink_endpoint
-from .types import PropertiesDict, RowPythonTypes, RowTypeRegistry
+from .types import PropertiesDict, RowPythonTypes, RowTypeRegistry, StrAnyDict
 from .utils import DEFAULT_USER_AGENT
 from .utils import next_page_token as parse_next_page_token
 
@@ -678,9 +679,34 @@ class Connection:
         else:
             logger.info("Trying to close a closed connection, ignoring")
 
+    @overload
+    def cursor(
+        self, *, as_dict: Literal[False] = ..., mode: Literal[ExecutionMode.SNAPSHOT] = ...
+    ) -> Cursor[StatementResultTuple]: ...
+    @overload
+    def cursor(
+        self, *, as_dict: Literal[True], mode: Literal[ExecutionMode.SNAPSHOT] = ...
+    ) -> Cursor[StrAnyDict]: ...
+    @overload
+    def cursor(
+        self, *, as_dict: Literal[False] = ..., mode: Literal[ExecutionMode.STREAMING_QUERY]
+    ) -> Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]]: ...
+    @overload
+    def cursor(
+        self, *, as_dict: Literal[True], mode: Literal[ExecutionMode.STREAMING_QUERY]
+    ) -> Cursor[StrAnyDict | ChangeloggedRow[StrAnyDict]]: ...
+    @overload
+    def cursor(
+        self,
+        *,
+        as_dict: bool = ...,
+        mode: Literal[ExecutionMode.SNAPSHOT_DDL, ExecutionMode.STREAMING_DDL],
+    ) -> Cursor[Never]: ...
+    @overload
+    def cursor(self, *, as_dict: bool = ..., mode: ExecutionMode = ...) -> Cursor[ResultRow]: ...
     def cursor(
         self, *, as_dict: bool = False, mode: ExecutionMode = ExecutionMode.SNAPSHOT
-    ) -> Cursor:
+    ) -> Cursor[ResultRow]:
         """
         Create a new cursor for executing statements. Defaults to creating
         a snapshot (bounded) query cursor for returning point-in-time results.
@@ -727,6 +753,11 @@ class Connection:
         4. **Changelog queries + as_dict=True** (streaming non-append-only, row as dicts):
            Returns ChangeloggedRow with dict: `ChangeloggedRow(op=Op.INSERT, row={"col1": "val1"})`
            Combines operation tracking with named column access
+
+        The matrix is also reflected statically: overloads on literal `as_dict` / `mode` make
+        `cursor()` a `Cursor[StatementResultTuple]`, `cursor(as_dict=True)` a `Cursor[StrAnyDict]`,
+        streaming modes a `Cursor` of the row type or `ChangeloggedRow` of it, DDL modes a
+        `Cursor[Never]`, and non-literal arguments a `Cursor[ResultRow]`.
 
         Args:
             as_dict: If True, return row data as dictionaries with column names as keys.
@@ -784,7 +815,17 @@ class Connection:
 
         return Cursor(self, as_dict=as_dict, execution_mode=mode)
 
-    def streaming_cursor(self, *, as_dict: bool = False) -> Cursor:
+    @overload
+    def streaming_cursor(
+        self, *, as_dict: Literal[False] = ...
+    ) -> Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]]: ...
+    @overload
+    def streaming_cursor(
+        self, *, as_dict: Literal[True]
+    ) -> Cursor[StrAnyDict | ChangeloggedRow[StrAnyDict]]: ...
+    @overload
+    def streaming_cursor(self, *, as_dict: bool = ...) -> Cursor[ResultRow]: ...
+    def streaming_cursor(self, *, as_dict: bool = False) -> Cursor[ResultRow]:
         """
         Create a streaming query cursor. Waits for RUNNING, iterates over continuous results.
 
@@ -805,10 +846,39 @@ class Connection:
         """
         return Cursor(self, as_dict=as_dict, execution_mode=ExecutionMode.STREAMING_QUERY)
 
+    @overload
+    def closing_cursor(
+        self, *, as_dict: Literal[False] = ..., mode: Literal[ExecutionMode.SNAPSHOT] = ...
+    ) -> AbstractContextManager[Cursor[StatementResultTuple]]: ...
+    @overload
+    def closing_cursor(
+        self, *, as_dict: Literal[True], mode: Literal[ExecutionMode.SNAPSHOT] = ...
+    ) -> AbstractContextManager[Cursor[StrAnyDict]]: ...
+    @overload
+    def closing_cursor(
+        self, *, as_dict: Literal[False] = ..., mode: Literal[ExecutionMode.STREAMING_QUERY]
+    ) -> AbstractContextManager[
+        Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]]
+    ]: ...
+    @overload
+    def closing_cursor(
+        self, *, as_dict: Literal[True], mode: Literal[ExecutionMode.STREAMING_QUERY]
+    ) -> AbstractContextManager[Cursor[StrAnyDict | ChangeloggedRow[StrAnyDict]]]: ...
+    @overload
+    def closing_cursor(
+        self,
+        *,
+        as_dict: bool = ...,
+        mode: Literal[ExecutionMode.SNAPSHOT_DDL, ExecutionMode.STREAMING_DDL],
+    ) -> AbstractContextManager[Cursor[Never]]: ...
+    @overload
+    def closing_cursor(
+        self, *, as_dict: bool = ..., mode: ExecutionMode = ...
+    ) -> AbstractContextManager[Cursor[ResultRow]]: ...
     @contextmanager
     def closing_cursor(
         self, *, as_dict: bool = False, mode: ExecutionMode = ExecutionMode.SNAPSHOT
-    ) -> Generator[Cursor, None, None]:
+    ) -> Generator[Cursor[Any], None, None]:
         """
         Context manager for creating and automatically closing a cursor.
 
@@ -839,8 +909,24 @@ class Connection:
         finally:
             cursor.close()
 
+    @overload
+    def closing_streaming_cursor(
+        self, *, as_dict: Literal[False] = ...
+    ) -> AbstractContextManager[
+        Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]]
+    ]: ...
+    @overload
+    def closing_streaming_cursor(
+        self, *, as_dict: Literal[True]
+    ) -> AbstractContextManager[Cursor[StrAnyDict | ChangeloggedRow[StrAnyDict]]]: ...
+    @overload
+    def closing_streaming_cursor(
+        self, *, as_dict: bool = ...
+    ) -> AbstractContextManager[Cursor[ResultRow]]: ...
     @contextmanager
-    def closing_streaming_cursor(self, *, as_dict: bool = False) -> Generator[Cursor, None, None]:
+    def closing_streaming_cursor(
+        self, *, as_dict: bool = False
+    ) -> Generator[Cursor[Any], None, None]:
         """
         Context manager for creating and automatically closing a streaming cursor.
 

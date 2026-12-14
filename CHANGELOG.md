@@ -4,6 +4,12 @@ All notable changes to this dbapi driver will be documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- `Cursor` is now generic over its row type, `Cursor[RowT_co]`, and `ChangeloggedRow` is generic over its row payload. `Connection.cursor()`, `closing_cursor()`, `streaming_cursor()` and `closing_streaming_cursor()` are overloaded on `as_dict` / `mode` so a type checker knows what `fetchone()` / `fetchall()` / iteration yield, e.g. `cursor()` is `Cursor[StatementResultTuple]` and `cursor(as_dict=True)` is `Cursor[dict[str, Any]]`, so `for a, b, c in cursor.fetchall()` type-checks. Typing only; no runtime change. `ResultRow` and `StatementResultTuple` are now exported. (#343)
+- Annotating a variable as a bare `Cursor` now means `Cursor[Any]` (previously the wide union); annotate `Cursor[ResultRow]` to keep the old behavior. Constructing `Cursor(...)` directly (rather than through a `Connection` factory) gives type checkers no row type; mypy asks for an annotation. (#343)
+- `SupportedPythonTypes` no longer spells `None` as `None.__class__`, which mypy evaluated as `Any`; mypy users get real row-element types now. (#343)
+
 ## 0.10.0, 2026-12-03
 
 ### Added

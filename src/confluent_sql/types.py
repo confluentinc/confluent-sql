@@ -1640,7 +1640,7 @@ _python_type_to_type_converter: dict[type, type[TypeConverter]] = {
 }
 
 SupportedPythonTypes: TypeAlias = (
-    None.__class__
+    None
     | SqlNone
     | bool
     | int
