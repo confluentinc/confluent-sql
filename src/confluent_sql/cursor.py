@@ -134,9 +134,12 @@ class Cursor(Generic[RowT_co]):
 
     Whether a statement is append-only is only known after `execute()`, and a non-append-only
     snapshot (e.g. an aggregation) yields `ChangeloggedRow` too, so it is not part of the type;
-    narrow a row with `isinstance(row, ChangeloggedRow)`.
+    after `execute()`, narrow the cursor with `is_append_only(cursor)` (plain rows from then on),
+    or a single row with `isinstance(row, ChangeloggedRow)`.
 
-    A bare `Cursor` annotation means `Cursor[Any]`; annotate `Cursor[ResultRow]` for the wide form.
+    The type parameter defaults to `ResultRow`, so a bare `Cursor` annotation means the wide
+    `Cursor[ResultRow]`: rows are still type-checked, just as the full union of row shapes. Use
+    `is_append_only(cursor)` to narrow it to plain rows.
     """
 
     def __init__(
