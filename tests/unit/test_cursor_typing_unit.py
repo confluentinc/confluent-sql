@@ -10,7 +10,7 @@ from typing import Never, assert_type
 
 import pytest
 
-from confluent_sql import ChangeloggedRow, Cursor, ExecutionMode
+from confluent_sql import ChangeloggedRow, Cursor, ExecutionMode, Op
 from confluent_sql.connection import Connection
 from confluent_sql.cursor import ResultRow
 from confluent_sql.result_readers import StatementResultTuple
@@ -110,6 +110,18 @@ def _fetch_typing(c: Connection) -> None:
         assert_type(streaming_row.row, StatementResultTuple)
     elif streaming_row is not None:
         assert_type(streaming_row, StatementResultTuple)
+
+
+def _row_alias_typing() -> None:
+    """Type-checked only: every ChangeloggedRow specialization the driver makes is a ResultRow."""
+    narrow = ChangeloggedRow(Op.INSERT, (1, "a"))  # a narrower payload than StatementResultTuple
+    wide: ChangeloggedRow[StatementResultTuple | StrAnyDict] = ChangeloggedRow(Op.INSERT, (1,))
+    rows: list[ResultRow] = [narrow, wide]
+    assert rows
+
+
+def test_row_alias_typing_helper_is_only_type_checked() -> None:
+    assert callable(_row_alias_typing)
 
 
 def test_fetch_typing_helper_is_only_type_checked() -> None:

@@ -1657,6 +1657,8 @@ SupportedPythonTypes: TypeAlias = (
     | dict
     | Counter
     | tuple
+    | RowPythonTypes
+    | variant.VariantValue
 )
 
 
