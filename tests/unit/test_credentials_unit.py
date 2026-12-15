@@ -8,7 +8,9 @@ covered by the `test_connection_*_unit.py` modules; this file drives the collabo
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
+from typing import Any
 from unittest.mock import Mock, patch
 
 import httpx
@@ -25,29 +27,40 @@ from confluent_sql.auth import FlinkBearerAuth
 from confluent_sql.connection import connect
 from confluent_sql.credentials import (
     _API_KEY_SCOPE_LIST,
-    ApiKeyParams,
-    ByoidcParams,
+    AuthParams,
     ConnectionCredentials,
     ControlPlaneSurface,
     KeyPair,
     KeyScope,
-    resolve_oauth_config,
 )
+from confluent_sql.oauth.config import PROD
 
 GLOBAL_KEY = {"global_api_key": "gk", "global_api_secret": "gs"}
 FLINK_KEY = {"flink_api_key": "fk", "flink_api_secret": "fs"}
 BYOIDC = {"external_access_token": "tok", "identity_pool_id": "pool-1"}
 
 
-def _api_key_auth(
-    *, external_access_token: str | None = None, identity_pool_id: str | None = None, **keys: str
-) -> ConnectionCredentials:
-    """A `ConnectionCredentials` configured from flat keywords, the way `Connection` spells them."""
+_KEY_KWARGS = tuple(f"{scope.value}_api_{half}" for scope in KeyScope for half in ("key", "secret"))
+
+
+def _params(**flat: Any) -> AuthParams:
+    """An `AuthParams` from `connect()`-style flat keywords: the `<scope>_api_key/_secret` ones
+    become `keys`, the rest (`auth` -> `mode`, `reauth`, BYOIDC, ...) pass through."""
+    keys = {
+        scope: KeyPair(
+            flat.pop(f"{scope.value}_api_key", None), flat.pop(f"{scope.value}_api_secret", None)
+        )
+        for scope in KeyScope
+    }
+    if "auth" in flat:
+        flat["mode"] = flat.pop("auth")
+    return AuthParams(keys=keys, **flat)
+
+
+def _api_key_auth(**flat: Any) -> ConnectionCredentials:
+    """A `ConnectionCredentials` configured from flat keywords, the way `connect()` spells them."""
     auth = ConnectionCredentials()
-    auth.configure_api_key_mode(
-        byoidc=ByoidcParams(external_access_token, identity_pool_id),
-        keys=ApiKeyParams.from_flat(**keys),
-    )
+    auth.configure_api_key_mode(_params(**flat))
     return auth
 
 
@@ -210,8 +223,11 @@ class TestReauthRaises:
 DEDICATED_SCOPES = [scope for scope in KeyScope if scope not in (KeyScope.GLOBAL, KeyScope.FLINK)]
 
 
-def _flat(scope: KeyScope, key: str | None = "k", secret: str | None = "s") -> ApiKeyParams:
-    return ApiKeyParams({scope: KeyPair(key, secret)})
+def _scope(
+    scope: KeyScope, key: str | None = "k", secret: str | None = "s"
+) -> dict[str, str | None]:
+    """The flat `connect()` keywords for one scope's pair."""
+    return {f"{scope.value}_api_key": key, f"{scope.value}_api_secret": secret}
 
 
 class TestKeyScope:
@@ -232,7 +248,6 @@ class TestKeyScope:
 class TestKeyPair:
     def test_repr_hides_the_secret(self) -> None:
         assert "hunter2" not in repr(KeyPair("the-key", "hunter2"))
-        assert "hunter2" not in repr(ApiKeyParams({KeyScope.GLOBAL: KeyPair("k", "hunter2")}))
 
     @pytest.mark.parametrize(
         ("key", "secret", "expected"),
@@ -251,90 +266,213 @@ class TestKeyPair:
             KeyPair(key, secret).complete(scope)
 
 
-class TestApiKeyParams:
-    def test_empty_supplies_nothing(self) -> None:
-        assert not ApiKeyParams().any_supplied
-        assert not ApiKeyParams.from_flat().any_supplied
+class TestAuthParamsKeys:
+    """The key-pair rules, all enforced when the `AuthParams` is constructed."""
 
-    @pytest.mark.parametrize("scope", list(KeyScope))
-    @pytest.mark.parametrize("half", ["key", "secret"])
-    def test_any_one_half_of_any_scope_counts_as_supplied(self, scope, half) -> None:
-        pair = KeyPair(**{half: "x"})
-        assert ApiKeyParams({scope: pair}).any_supplied
+    def test_no_credential_at_all_is_rejected(self) -> None:
+        with pytest.raises(InterfaceError, match="global_api_key/global_api_secret or flink_api"):
+            AuthParams()
 
     def test_empty_strings_count_as_absent(self) -> None:
-        assert not ApiKeyParams({scope: KeyPair("", "") for scope in KeyScope}).any_supplied
-
-    @pytest.mark.parametrize(
-        ("key", "secret", "material"),
-        [("gk", "gs", True), ("gk", None, True), (None, "gs", True), ("", "", False)],
-    )
-    def test_global_material_is_either_half_of_the_pair(
-        self, key: str | None, secret: str | None, material: bool
-    ) -> None:
-        keys = ApiKeyParams.from_flat(global_api_key=key, global_api_secret=secret)
-
-        assert keys.has_global_material is material
-
-    def test_global_pair_needs_both_halves(self) -> None:
-        assert ApiKeyParams.from_flat(**GLOBAL_KEY).global_pair == ("gk", "gs")
-        assert ApiKeyParams.from_flat(global_api_key="gk").global_pair is None
-        assert ApiKeyParams().global_pair is None
+        with pytest.raises(InterfaceError, match="Either global_api_key"):
+            _params(**_scope(KeyScope.GLOBAL, "", ""), **_scope(KeyScope.FLINK, "", ""))
+        assert _params(**_scope(KeyScope.GLOBAL, "", ""), **FLINK_KEY).flink_pair() == ("fk", "fs")
 
     @pytest.mark.parametrize("scope", DEDICATED_SCOPES)
     def test_dedicated_pair_used_when_no_global(self, scope) -> None:
-        assert _flat(scope).pair_for(scope) == ("k", "s")
-        assert ApiKeyParams().pair_for(scope) is None
+        assert _params(**FLINK_KEY, **_scope(scope)).pair_for(scope) == ("k", "s")
+        assert _params(**FLINK_KEY).pair_for(scope) is None
 
     @pytest.mark.parametrize("scope", DEDICATED_SCOPES)
     def test_complete_global_beats_dedicated_and_ignores_a_half_dedicated_pair(self, scope) -> None:
-        keys = ApiKeyParams({KeyScope.GLOBAL: KeyPair("gk", "gs"), scope: KeyPair("k", None)})
-        assert keys.pair_for(scope) == ("gk", "gs")
+        params = _params(**GLOBAL_KEY, **_scope(scope, "k", None))  # does not raise
+
+        assert params.pair_for(scope) == ("gk", "gs")
 
     @pytest.mark.parametrize("scope", DEDICATED_SCOPES)
-    def test_half_dedicated_pair_raises_naming_the_scope(self, scope) -> None:
-        with pytest.raises(InterfaceError, match=f"{scope.value}_api_key and"):
-            _flat(scope, "k", None).pair_for(scope)
+    def test_half_dedicated_pair_without_global_raises_naming_the_scope(self, scope) -> None:
+        with pytest.raises(InterfaceError, match=f"^{scope.value}_api_key and"):
+            _params(**FLINK_KEY, **_scope(scope, "k", None))
 
-    @pytest.mark.parametrize(("key", "secret"), [("gk", None), (None, "gs")])
-    def test_half_global_does_not_short_circuit(self, key, secret) -> None:
-        keys = ApiKeyParams(
-            {KeyScope.GLOBAL: KeyPair(key, secret), KeyScope.TABLEFLOW: KeyPair("k", "s")}
-        )
-        assert keys.pair_for(KeyScope.TABLEFLOW) == ("k", "s")
+    @pytest.mark.parametrize(
+        ("key", "secret"), [("gk", None), ("gk", ""), (None, "gs"), ("", "gs")]
+    )
+    def test_half_global_pair_raises_even_with_a_complete_flink_pair(self, key, secret) -> None:
+        with pytest.raises(
+            InterfaceError, match="^global_api_key and global_api_secret must be provided together$"
+        ):
+            _params(**_scope(KeyScope.GLOBAL, key, secret), **FLINK_KEY)
+
+    @pytest.mark.parametrize(("key", "secret"), [("fk", None), (None, "fs")])
+    def test_half_flink_pair_raises(self, key, secret) -> None:
+        with pytest.raises(InterfaceError, match="^flink_api_key and flink_api_secret must be"):
+            _params(**_scope(KeyScope.FLINK, key, secret))
 
     def test_global_only_surface_ignores_dedicated_pairs(self) -> None:
-        assert _flat(KeyScope.TABLEFLOW).pair_for(None) is None
-        assert ApiKeyParams.from_flat(**GLOBAL_KEY).pair_for(None) == ("gk", "gs")
+        assert _params(**FLINK_KEY, **_scope(KeyScope.TABLEFLOW)).pair_for(None) is None
+        assert _params(**GLOBAL_KEY).pair_for(None) == ("gk", "gs")
+
+    @pytest.mark.parametrize(
+        ("flat", "pair"),
+        [
+            (GLOBAL_KEY, ("gk", "gs")),
+            (FLINK_KEY, ("fk", "fs")),
+            ({**GLOBAL_KEY, **FLINK_KEY}, ("gk", "gs")),
+        ],
+    )
+    def test_flink_pair_prefers_global(self, flat, pair) -> None:
+        assert _params(**flat).flink_pair() == pair
 
 
 class TestFlinkPairWarning:
-    BOTH = ApiKeyParams.from_flat(**GLOBAL_KEY, **FLINK_KEY)
+    BOTH = {**GLOBAL_KEY, **FLINK_KEY}
 
-    def test_flink_pair_is_pure_and_never_warns(self, caplog) -> None:
+    def test_selection_is_pure_and_never_warns(self, caplog) -> None:
         with caplog.at_level("WARNING"):
-            assert self.BOTH.flink_pair() == ("gk", "gs")
-            assert self.BOTH.flink_pair() == ("gk", "gs")
+            params = _params(**self.BOTH)
+            assert params.flink_pair() == ("gk", "gs")
+            assert params.flink_pair() == ("gk", "gs")
         assert not caplog.records
 
     @pytest.mark.parametrize(
-        ("keys", "shadowed"),
+        ("flat", "shadowed"),
         [
             (BOTH, True),
-            (ApiKeyParams.from_flat(**GLOBAL_KEY), False),
-            (ApiKeyParams.from_flat(**FLINK_KEY), False),
-            (ApiKeyParams.from_flat(**GLOBAL_KEY, flink_api_key="fk"), False),
+            (GLOBAL_KEY, False),
+            (FLINK_KEY, False),
         ],
     )
-    def test_shadowed_only_when_both_pairs_complete(self, keys, shadowed) -> None:
-        assert keys.flink_pair_shadowed() is shadowed
+    def test_shadowed_only_when_both_pairs_complete(self, flat, shadowed) -> None:
+        assert _params(**flat).flink_pair_shadowed() is shadowed
 
     def test_configuring_warns_exactly_once(self, caplog) -> None:
         with caplog.at_level("WARNING"):
-            _api_key_auth(**GLOBAL_KEY, **FLINK_KEY)
+            _api_key_auth(**self.BOTH)
         warnings = [r for r in caplog.records if r.levelname == "WARNING"]
         assert len(warnings) == 1
         assert "ignoring flink_api_key/flink_api_secret" in warnings[0].getMessage()
+
+
+class TestModeValidation:
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            ({"reauth": "sometimes"}, "reauth must be 'auto' or 'raise', got 'sometimes'"),
+            ({"mode": "saml"}, "auth must be 'api_key' or 'oauth', got 'saml'"),
+            ({**FLINK_KEY, "oauth_config": PROD}, "oauth_config may only be supplied when auth="),
+            ({**FLINK_KEY, "reauth": "raise"}, "reauth may only be supplied when auth='oauth'"),
+        ],
+    )
+    def test_bad_mode_selection(self, kwargs, message) -> None:
+        with pytest.raises(InterfaceError, match=message):
+            _params(**kwargs)
+
+    def test_validation_order_reauth_value_before_mode_value(self) -> None:
+        with pytest.raises(InterfaceError, match="reauth must be"):
+            _params(auth="saml", reauth="sometimes")
+
+    def test_api_key_mode_has_no_oauth_login(self) -> None:
+        params = _params(**FLINK_KEY)
+
+        assert not params.is_oauth
+        assert params.oauth_login_config is None
+
+    def test_oauth_mode_logs_in_against_prod_by_default(self) -> None:
+        params = _params(auth="oauth")
+
+        assert params.is_oauth
+        assert params.oauth_login_config is PROD
+
+    def test_oauth_mode_honours_an_explicit_config(self) -> None:
+        config = dataclasses.replace(PROD)
+
+        assert _params(auth="oauth", oauth_config=config).oauth_login_config is config
+
+    def test_oauth_reauth_raise_is_accepted(self) -> None:
+        assert _params(auth="oauth", reauth="raise").reauth == "raise"
+
+    @pytest.mark.parametrize("scope", list(KeyScope))
+    @pytest.mark.parametrize("half", ["key", "secret"])
+    def test_oauth_rejects_any_single_api_key_parameter(self, scope, half) -> None:
+        flat = {f"{scope.value}_api_{half}": "x"}
+        with pytest.raises(
+            InterfaceError,
+            match=r"auth='oauth' cannot be combined with API key credentials "
+            r"\(global/flink/tableflow/connect/cloud\)",
+        ):
+            _params(auth="oauth", **flat)
+
+    @pytest.mark.parametrize("name", ["external_access_token", "identity_pool_id"])
+    def test_oauth_rejects_either_byoidc_parameter(self, name) -> None:
+        with pytest.raises(InterfaceError, match="BYOIDC"):
+            _params(auth="oauth", **{name: "x"})
+
+    @pytest.mark.parametrize("scope", list(KeyScope))
+    def test_byoidc_rejects_any_api_key_parameter(self, scope) -> None:
+        with pytest.raises(
+            InterfaceError,
+            match=r"external_access_token cannot be combined with API key credentials "
+            r"\(global/flink/tableflow/connect/cloud\)",
+        ):
+            _params(**BYOIDC, **_scope(scope, "x", None))
+
+    @pytest.mark.parametrize("name", ["external_access_token", "identity_pool_id"])
+    def test_byoidc_halves_must_come_together(self, name) -> None:
+        with pytest.raises(
+            InterfaceError,
+            match="^external_access_token and identity_pool_id must be provided together$",
+        ):
+            _params(**{name: "x"})
+
+    def test_byoidc_needs_no_api_key(self) -> None:
+        params = _params(**BYOIDC)
+
+        assert params.is_byoidc
+        assert not params.is_oauth
+        assert not _params(**FLINK_KEY).is_byoidc
+
+
+class TestHasGlobalReach:
+    @pytest.mark.parametrize(
+        ("flat", "reach"),
+        [
+            ({"auth": "oauth"}, True),
+            (GLOBAL_KEY, True),
+            ({**GLOBAL_KEY, **FLINK_KEY}, True),
+            (FLINK_KEY, False),
+            ({**FLINK_KEY, **_scope(KeyScope.CLOUD)}, False),
+            (BYOIDC, False),
+        ],
+    )
+    def test_oauth_or_complete_global_pair(self, flat, reach) -> None:
+        assert _params(**flat).has_global_reach is reach
+
+
+class TestAuthParamsValueSemantics:
+    def test_repr_never_shows_a_secret_or_the_bearer_token(self) -> None:
+        sentinels = ["gsecret-1", "fsecret-2", "tsecret-3", "csecret-4", "asecret-5", "bearer-6"]
+        flat: dict[str, Any] = {}
+        for scope, sentinel in zip(KeyScope, sentinels[:5], strict=True):
+            flat.update(_scope(scope, f"{scope.value}-key", sentinel))
+
+        byoidc = {**BYOIDC, "external_access_token": sentinels[5]}
+        text = repr(_params(**flat)) + repr(_params(**byoidc))
+
+        for sentinel in sentinels:
+            assert sentinel not in text
+
+    def test_keys_are_immutable_after_construction(self) -> None:
+        source = {KeyScope.GLOBAL: KeyPair("gk", "gs")}
+        params = AuthParams(keys=source)
+
+        with pytest.raises(TypeError):
+            params.keys[KeyScope.FLINK] = KeyPair("fk", "fs")  # type: ignore[index]
+        source[KeyScope.GLOBAL] = KeyPair("other", "other")  # a later change to the caller's dict
+        assert params.pair_for(None) == ("gk", "gs")
+
+    def test_fields_are_frozen(self) -> None:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            _params(**GLOBAL_KEY).reauth = "raise"  # type: ignore[misc]
 
 
 class TestSurfaceCoverage:
@@ -343,37 +481,3 @@ class TestSurfaceCoverage:
 
         for surface in ControlPlaneSurface:
             assert auth.for_surface(surface) is not None
-
-
-class TestResolveOAuthConfig:
-    @staticmethod
-    def _resolve(
-        auth: str = "oauth",
-        *,
-        byoidc: ByoidcParams | None = None,
-        keys: ApiKeyParams | None = None,
-        reauth: str = "auto",
-    ):
-        return resolve_oauth_config(
-            auth,
-            oauth_config=None,
-            reauth=reauth,
-            byoidc=byoidc or ByoidcParams(),
-            keys=keys or ApiKeyParams(),
-        )
-
-    def test_api_key_mode_selects_no_oauth(self) -> None:
-        assert self._resolve("api_key") is None
-
-    def test_oauth_mode_returns_a_config(self) -> None:
-        assert self._resolve("oauth") is not None
-
-    @pytest.mark.parametrize("scope", list(KeyScope))
-    def test_oauth_rejects_any_single_api_key_parameter(self, scope: KeyScope) -> None:
-        with pytest.raises(InterfaceError, match="API key credentials"):
-            self._resolve(keys=_flat(scope, "x", "x"))
-
-    @pytest.mark.parametrize("name", ["external_access_token", "identity_pool_id"])
-    def test_oauth_rejects_either_byoidc_parameter(self, name: str) -> None:
-        with pytest.raises(InterfaceError, match="BYOIDC"):
-            self._resolve(byoidc=ByoidcParams(**{name: "x"}))
