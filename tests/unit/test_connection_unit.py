@@ -25,7 +25,7 @@ from confluent_sql.connection import (
     connect,
 )
 from confluent_sql.context import BACKGROUND
-from confluent_sql.credentials import AuthParams, KeyPair, KeyScope
+from confluent_sql.credentials import AuthMethod, KeyPair, KeyScope
 from confluent_sql.exceptions import RequestTimeoutError, StatementStoppedError
 from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.service_client import ServiceClient
@@ -36,12 +36,12 @@ from tests.conftest import ConnectionFactory, controlplane_httpx, dataplane_http
 from tests.unit.conftest import MockConnectionFactory, StatementResponseFactory, as_dry_run
 
 
-def _global_key_auth() -> AuthParams:
-    return AuthParams(keys={KeyScope.GLOBAL: KeyPair("valid-key", "valid-secret")})
+def _global_key_auth() -> AuthMethod:
+    return AuthMethod.api_key({KeyScope.GLOBAL: ("valid-key", "valid-secret")})
 
 
-def _flink_key_auth() -> AuthParams:
-    return AuthParams(keys={KeyScope.FLINK: KeyPair("valid-key", "valid-secret")})
+def _flink_key_auth() -> AuthMethod:
+    return AuthMethod.api_key({KeyScope.FLINK: ("valid-key", "valid-secret")})
 
 
 @pytest.fixture()
@@ -233,7 +233,7 @@ class TestTimeoutsReachTheConnection:
                 cloud_region="us-east-1",
                 endpoint=None,
                 organization_id="4567",
-                credentials=_flink_key_auth(),
+                auth=_flink_key_auth(),
             )
 
 
@@ -754,16 +754,16 @@ class TestConnectionInit:
                 environment_id="foo_id",
                 compute_pool_id="1234",
                 organization_id="4567",
-                credentials=_flink_key_auth(),
+                auth=_flink_key_auth(),
                 cloud_provider=cloud_provider,
                 cloud_region=cloud_region,
                 endpoint=endpoint,
             )
 
     def test_credentials_are_required_direct_construction(self):
-        """`credentials=` has no default: an empty AuthParams() is invalid, so omitting it is a
+        """`auth=` has no default: an empty AuthMethod() is invalid, so omitting it is a
         TypeError rather than a silently-unauthenticated connection (#290)."""
-        with pytest.raises(TypeError, match="credentials"):
+        with pytest.raises(TypeError, match="'auth'"):
             Connection(  # type: ignore[call-arg]
                 timeouts=DEFAULT_TIMEOUTS,
                 environment_id="env-id",
@@ -775,7 +775,7 @@ class TestConnectionInit:
 
     def test_credential_error_precedes_environment_id_error(self):
         """Credential mistakes surface first, whatever else is wrong (they are raised while the
-        AuthParams is built, before Connection() is reached) (#290)."""
+        AuthMethod is built, before Connection() is reached) (#290)."""
         with pytest.raises(InterfaceError, match="global_api_key and global_api_secret must be"):
             connect(
                 environment_id="",
@@ -794,7 +794,7 @@ class TestConnectionInit:
                 timeouts=DEFAULT_TIMEOUTS,
                 environment_id="",
                 organization_id="4567",
-                credentials=_flink_key_auth(),
+                auth=_flink_key_auth(),
                 cloud_provider="aws",
                 cloud_region="us-east-1",
                 endpoint=None,
@@ -810,7 +810,7 @@ class TestConnectionInit:
                 timeouts=DEFAULT_TIMEOUTS,
                 environment_id="env-id",
                 organization_id="",
-                credentials=_flink_key_auth(),
+                auth=_flink_key_auth(),
                 cloud_provider="aws",
                 cloud_region="us-east-1",
                 endpoint=None,
@@ -828,7 +828,7 @@ class TestConnectionInit:
             timeouts=DEFAULT_TIMEOUTS,
             environment_id="env-id",
             organization_id="",
-            credentials=_global_key_auth(),
+            auth=_global_key_auth(),
             cloud_provider="aws",
             cloud_region="us-east-1",
             endpoint=None,
@@ -882,7 +882,7 @@ class TestConnectChecks:
         """
         connection = Connection(
             timeouts=DEFAULT_TIMEOUTS,
-            credentials=_flink_key_auth(),
+            auth=_flink_key_auth(),
             environment_id="env-id",
             organization_id="org-id",
             cloud_provider="aws",
@@ -905,7 +905,7 @@ class TestConnectChecks:
         mocker.patch.object(ServiceClient, "request", return_value=mock_response)
         connection = Connection(
             timeouts=DEFAULT_TIMEOUTS,
-            credentials=_global_key_auth(),
+            auth=_global_key_auth(),
             environment_id="env-id",
             cloud_provider="aws",
             cloud_region="us-east-1",
@@ -937,7 +937,7 @@ class TestConnectChecks:
         regression guard): the global-key relaxation must not leak to a mere Tableflow key, so
         this pins that a Tableflow key can't smuggle an omitted org past the gate. (A Flink pair
         makes the credentials constructible; a Tableflow pair alone is rejected earlier, by
-        AuthParams.)"""
+        AuthMethod.)"""
         with pytest.raises(InterfaceError, match="Organization ID is required"):
             connection_factory(
                 environment_id="foo_id",
@@ -1233,7 +1233,7 @@ class TestConnectChecks:
 
 
 def _resolve_api_credentials(global_key, global_secret, flink_key, flink_secret):
-    return AuthParams(
+    return AuthMethod(
         keys={
             KeyScope.GLOBAL: KeyPair(global_key, global_secret),
             KeyScope.FLINK: KeyPair(flink_key, flink_secret),
@@ -1242,7 +1242,7 @@ def _resolve_api_credentials(global_key, global_secret, flink_key, flink_secret)
 
 
 class TestApiCredentialResolution:
-    """Unit tests over AuthParams.flink_pair -- the single source of truth for which
+    """Unit tests over AuthMethod.flink_pair -- the single source of truth for which
     key/secret pair authenticates a connection (#112)."""
 
     @pytest.mark.parametrize(

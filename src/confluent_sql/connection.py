@@ -22,7 +22,7 @@ from .connect_options import DEFAULT_TIMEOUTS, Timeouts
 from .connectors import ConnectorApi
 from .context import BACKGROUND, Context
 from .credentials import (
-    AuthParams,
+    AuthMethod,
     ConnectionCredentials,
     ControlPlaneSurface,
     KeyPair,
@@ -262,11 +262,11 @@ def connect(  # noqa: PLR0913
     """
 
     # connect() is the one adapter from flat keywords to structured intake. Credential validation
-    # lives in AuthParams, which raises here -- before any network or browser activity, and before
+    # lives in AuthMethod, which raises here -- before any network or browser activity, and before
     # any of Connection.__init__()'s lesser checks. Everything else is validated in
     # Connection.__init__() (#213), so a direct Connection() caller (who builds their own
-    # AuthParams) gets identical validation.
-    credentials = AuthParams(
+    # AuthMethod) gets identical validation.
+    auth_method = AuthMethod(
         mode=auth,
         keys={
             KeyScope.GLOBAL: KeyPair(global_api_key, global_api_secret),
@@ -287,7 +287,7 @@ def connect(  # noqa: PLR0913
         cloud_region,
         endpoint,
         organization_id,
-        credentials=credentials,
+        auth=auth_method,
         compute_pool_id=compute_pool_id,
         database=database,
         database_kafka_cluster_id=database_kafka_cluster_id,
@@ -417,7 +417,7 @@ class Connection:
         endpoint: str | None,
         organization_id: str = "",
         *,
-        credentials: AuthParams,
+        auth: AuthMethod,
         compute_pool_id: str | None = None,
         database: str | None = None,
         database_kafka_cluster_id: str | None = None,
@@ -431,11 +431,11 @@ class Connection:
         Initialize a new connection to a Confluent SQL service.
 
         Args:
-            credentials: How to authenticate, as one validated `AuthParams` (API keys, a BYOIDC
+            auth: How to authenticate, as one validated `AuthMethod` (API keys, a BYOIDC
                 bearer token, or the interactive OAuth login, plus the oauth `reauth` policy).
-                Required: an empty `AuthParams()` is itself invalid. `connect()` builds one from
+                Required: an empty `AuthMethod()` is itself invalid. `connect()` builds one from
                 its flat keyword arguments, which document each field. Every credential rule is
-                checked when the `AuthParams` is constructed, so any credential error is raised
+                checked when the `AuthMethod` is constructed, so any credential error is raised
                 before this constructor is reached.
             environment_id: Environment ID
             cloud_provider: Cloud provider (required if endpoint is not provided, unless both it
@@ -494,9 +494,9 @@ class Connection:
                            when its caller passes none).
         """
 
-        # Credential errors were already raised when `credentials` was built, so they always
+        # Credential errors were already raised when `auth` was built, so they always
         # precede the lesser checks below.
-        self._credentials = ConnectionCredentials(credentials.reauth)
+        self._credentials = ConnectionCredentials(auth.reauth)
 
         # Validated here (not only in connect()) so direct Connection() construction fails fast
         # too (#213): an empty environment_id interpolates into request paths and would otherwise
@@ -509,7 +509,7 @@ class Connection:
         # organization_id with no way to discover it would be silently accepted and only surface
         # later as a malformed request path / confusing 404 (organization_id is interpolated into
         # the Flink base URL). A global key or an oauth login can discover it; nothing else can.
-        if not organization_id and not credentials.has_global_reach:
+        if not organization_id and not auth.has_global_reach:
             raise InterfaceError("Organization ID is required")
         # Fold a falsy pool ("" or None) into None so the attribute honestly reports the
         # absence of a default pool rather than carrying an unusable empty string.
@@ -551,18 +551,16 @@ class Connection:
             endpoint=endpoint,
             cloud_provider=cloud_provider,
             cloud_region=cloud_region,
-            can_infer=bool(
-                (database or database_kafka_cluster_id) and credentials.has_global_reach
-            ),
+            can_infer=bool((database or database_kafka_cluster_id) and auth.has_global_reach),
         )
         infer_cloud = flink_endpoint is None
         if flink_endpoint is not None:
             self._transport.set_flink_endpoint(flink_endpoint)
 
-        if credentials.is_oauth:
-            self._init_oauth(credentials, organization_id)
+        if auth.is_oauth:
+            self._init_oauth(auth, organization_id)
         else:
-            self._credentials.configure_api_key_mode(credentials)
+            self._credentials.configure_api_key_mode(auth)
         self._connector_api = None
         self._tableflow_api = None
         self._statements_api = None
@@ -1822,7 +1820,7 @@ class Connection:
 
     def _init_oauth(
         self,
-        credentials: AuthParams,
+        auth: AuthMethod,
         organization_id: str,
     ) -> None:
         """The `auth="oauth"` half of `__init__`: log in (or join or reuse the process's login),
@@ -1830,7 +1828,7 @@ class Connection:
 
         May block for minutes on a real browser login -- or return immediately, joining one already
         in flight, or reusing an already-established one. Every cheap validation in `__init__`
-        (including `AuthParams`' own mutual-exclusion checks) has already run, so a bad parameter
+        (including `AuthMethod`' own mutual-exclusion checks) has already run, so a bad parameter
         combination never pops a browser before failing. `organization_id or None` (not the raw
         parameter) is what the holder sees, so an omitted org -- spelled "" since organization_id
         has no default -- is treated by its one-identity guard as "inherit," never as a conflicting
@@ -1844,16 +1842,16 @@ class Connection:
         process. A named organization needs no check, and a connection that reuses or joins an
         established login inherits its (already accepted) organization.
         """
-        login_config = credentials.oauth_login_config
+        login_config = auth.oauth_login_config
         if login_config is None:
-            raise InternalError("driver bug: _init_oauth() given non-oauth credentials")
+            raise InternalError("driver bug: _init_oauth() given non-oauth AuthMethod")
         try:
             provider = acquire(
                 login_config,
                 organization_id or None,
                 http_timeout_secs=self.http_timeout_secs,
                 http_user_agent=self._transport.user_agent,
-                provider_factory=credentials.oauth_provider_factory,
+                provider_factory=auth.oauth_provider_factory,
                 # Get a callback upon successful login to validate/set the organization if
                 # not provided.
                 validate_login=None if organization_id else self._validate_oauth_login,

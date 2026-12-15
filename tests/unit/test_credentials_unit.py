@@ -27,7 +27,7 @@ from confluent_sql.auth import FlinkBearerAuth
 from confluent_sql.connection import connect
 from confluent_sql.credentials import (
     _API_KEY_SCOPE_LIST,
-    AuthParams,
+    AuthMethod,
     ConnectionCredentials,
     ControlPlaneSurface,
     KeyPair,
@@ -43,8 +43,8 @@ BYOIDC = {"external_access_token": "tok", "identity_pool_id": "pool-1"}
 _KEY_KWARGS = tuple(f"{scope.value}_api_{half}" for scope in KeyScope for half in ("key", "secret"))
 
 
-def _params(**flat: Any) -> AuthParams:
-    """An `AuthParams` from `connect()`-style flat keywords: the `<scope>_api_key/_secret` ones
+def _params(**flat: Any) -> AuthMethod:
+    """An `AuthMethod` from `connect()`-style flat keywords: the `<scope>_api_key/_secret` ones
     become `keys`, the rest (`auth` -> `mode`, `reauth`, BYOIDC, ...) pass through."""
     keys = {
         scope: KeyPair(
@@ -54,7 +54,7 @@ def _params(**flat: Any) -> AuthParams:
     }
     if "auth" in flat:
         flat["mode"] = flat.pop("auth")
-    return AuthParams(keys=keys, **flat)
+    return AuthMethod(keys=keys, **flat)
 
 
 def _api_key_auth(**flat: Any) -> ConnectionCredentials:
@@ -266,12 +266,12 @@ class TestKeyPair:
             KeyPair(key, secret).complete(scope)
 
 
-class TestAuthParamsKeys:
-    """The key-pair rules, all enforced when the `AuthParams` is constructed."""
+class TestAuthMethodKeys:
+    """The key-pair rules, all enforced when the `AuthMethod` is constructed."""
 
     def test_no_credential_at_all_is_rejected(self) -> None:
         with pytest.raises(InterfaceError, match="global_api_key/global_api_secret or flink_api"):
-            AuthParams()
+            AuthMethod()
 
     def test_empty_strings_count_as_absent(self) -> None:
         with pytest.raises(InterfaceError, match="Either global_api_key"):
@@ -448,7 +448,7 @@ class TestHasGlobalReach:
         assert _params(**flat).has_global_reach is reach
 
 
-class TestAuthParamsValueSemantics:
+class TestAuthMethodValueSemantics:
     def test_repr_never_shows_a_secret_or_the_bearer_token(self) -> None:
         sentinels = ["gsecret-1", "fsecret-2", "tsecret-3", "csecret-4", "asecret-5", "bearer-6"]
         flat: dict[str, Any] = {}
@@ -463,7 +463,7 @@ class TestAuthParamsValueSemantics:
 
     def test_keys_are_immutable_after_construction(self) -> None:
         source = {KeyScope.GLOBAL: KeyPair("gk", "gs")}
-        params = AuthParams(keys=source)
+        params = AuthMethod(keys=source)
 
         with pytest.raises(TypeError):
             params.keys[KeyScope.FLINK] = KeyPair("fk", "fs")  # type: ignore[index]
@@ -473,6 +473,37 @@ class TestAuthParamsValueSemantics:
     def test_fields_are_frozen(self) -> None:
         with pytest.raises(dataclasses.FrozenInstanceError):
             _params(**GLOBAL_KEY).reauth = "raise"  # type: ignore[misc]
+
+
+class TestConstructors:
+    def test_api_key_accepts_tuples_and_key_pairs(self) -> None:
+        params = AuthMethod.api_key(
+            {KeyScope.GLOBAL: ("gk", "gs"), KeyScope.TABLEFLOW: KeyPair("tk", "ts")}
+        )
+
+        assert params.pair_for(None) == ("gk", "gs")
+        assert params.keys[KeyScope.TABLEFLOW] == KeyPair("tk", "ts")
+
+    def test_api_key_validates(self) -> None:
+        with pytest.raises(InterfaceError, match="must be provided"):
+            AuthMethod.api_key({})
+        with pytest.raises(InterfaceError, match="^global_api_key and global_api_secret"):
+            AuthMethod.api_key({KeyScope.GLOBAL: KeyPair("gk", None)})
+
+    def test_byoidc(self) -> None:
+        params = AuthMethod.byoidc("tok", "pool-1")
+
+        assert params.is_byoidc
+        assert params.identity_pool_id == "pool-1"
+        with pytest.raises(InterfaceError, match="must be provided together"):
+            AuthMethod.byoidc("tok", "")
+
+    def test_oauth(self) -> None:
+        params = AuthMethod.oauth(reauth="raise")
+
+        assert params.is_oauth
+        assert params.reauth == "raise"
+        assert params.oauth_login_config is PROD
 
 
 class TestSurfaceCoverage:

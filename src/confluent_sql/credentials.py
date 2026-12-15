@@ -7,7 +7,7 @@ can no longer be refreshed. `ConnectionCredentials` resolves that once and answe
 questions, so `Connection` holds one collaborator instead of the half-dozen attributes that used to
 encode them.
 
-`AuthParams` is the pure, network-free intake value: it carries the credential-bearing `connect()`
+`AuthMethod` is the pure, network-free intake value: it carries the credential-bearing `connect()`
 parameters and validates them all on construction.
 """
 
@@ -92,15 +92,16 @@ class KeyPair:
 
 
 @dataclass(frozen=True)
-class AuthParams:
+class AuthMethod:
     """Everything the caller said about how to authenticate, validated on construction.
 
     Pure and network-free: every credential rule is checked in `__post_init__`, so an invalid
-    combination raises before any network or browser activity, and a constructed `AuthParams` is
+    combination raises before any network or browser activity, and a constructed `AuthMethod` is
     known-good. Holds no `httpx.Auth` -- `ConnectionCredentials` builds those from it. Empty
     strings count as absent everywhere.
 
-    `connect()` builds one from its flat keywords; direct `Connection()` callers build their own.
+    `connect()` builds one from its flat keywords; direct `Connection()` callers use the `api_key`,
+    `byoidc` and `oauth` constructors.
     A new key pair is a new `KeyScope` member, not a new field here.
     """
 
@@ -116,6 +117,39 @@ class AuthParams:
     oauth_provider_factory: ProviderFactory = CCloudOAuth
     """Internal testing hook for `mode="oauth"`."""
     reauth: Literal["auto", "raise"] = "auto"
+
+    # --- Constructors: one per way of authenticating; all validate like the plain constructor.
+    @classmethod
+    def api_key(cls, pairs: Mapping[KeyScope, KeyPair | tuple[str, str]]) -> AuthMethod:
+        """API-key authentication. `pairs` maps each supplied scope to a `KeyPair` or a plain
+        `(key, secret)` tuple, e.g. `AuthMethod.api_key({KeyScope.GLOBAL: (key, secret)})`."""
+        return cls(
+            keys={
+                scope: KeyPair(*pair) if isinstance(pair, tuple) else pair
+                for scope, pair in pairs.items()
+            }
+        )
+
+    @classmethod
+    def byoidc(cls, external_access_token: str, identity_pool_id: str) -> AuthMethod:
+        """BYOIDC bearer-token authentication (Flink data plane only)."""
+        return cls(external_access_token=external_access_token, identity_pool_id=identity_pool_id)
+
+    @classmethod
+    def oauth(
+        cls,
+        *,
+        oauth_config: CCloudOAuthConfig | None = None,
+        oauth_provider_factory: ProviderFactory = CCloudOAuth,
+        reauth: Literal["auto", "raise"] = "auto",
+    ) -> AuthMethod:
+        """Interactive OAuth login. The arguments are not public API; see `connect()`."""
+        return cls(
+            mode="oauth",
+            oauth_config=oauth_config,
+            oauth_provider_factory=oauth_provider_factory,
+            reauth=reauth,
+        )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "keys", MappingProxyType(dict(self.keys)))
@@ -273,8 +307,8 @@ class AuthParams:
         )
 
 
-def _flink_auth_for(params: AuthParams) -> httpx.Auth:
-    """Build the Flink data-plane auth for a non-oauth `AuthParams`: a BYOIDC bearer token, or HTTP
+def _flink_auth_for(params: AuthMethod) -> httpx.Auth:
+    """Build the Flink data-plane auth for a non-oauth `AuthMethod`: a BYOIDC bearer token, or HTTP
     Basic over `flink_pair()`. Issues the "flink pair ignored" warning, once per call."""
     if params.is_byoidc:
         return FlinkBearerAuth(
@@ -384,7 +418,7 @@ class ConnectionCredentials:
         return self._oauth_provider.metrics if self._oauth_provider is not None else None
 
     # --- Configuration
-    def configure_api_key_mode(self, params: AuthParams) -> None:
+    def configure_api_key_mode(self, params: AuthMethod) -> None:
         """Resolve the non-oauth modes: BYOIDC if the token pair is given, else API key.
 
         `params` was fully validated on construction, so this only builds the `httpx.Auth`
@@ -396,7 +430,7 @@ class ConnectionCredentials:
                 `adopt_oauth_provider` instead.
         """
         if params.is_oauth:
-            raise InternalError("driver bug: configure_api_key_mode() given oauth AuthParams")
+            raise InternalError("driver bug: configure_api_key_mode() given oauth AuthMethod")
         self._flink_auth = _flink_auth_for(params)
         self._byoidc = params.is_byoidc
         self._surface_auth = {

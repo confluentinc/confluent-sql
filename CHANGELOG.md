@@ -6,24 +6,24 @@ All notable changes to this dbapi driver will be documented in this file.
 
 ### Added
 
-- `AuthParams`, `KeyPair` and `KeyScope` are exported: the validated credential intake that `Connection()` now takes (see below). `AuthParams` checks every credential rule when constructed, so an invalid combination fails before any network or browser activity. Its `repr()` never shows a secret or bearer token. (#290)
+- `AuthMethod`, `KeyPair` and `KeyScope` are exported: the validated authentication value that `Connection()` now takes (see below), built with `AuthMethod.api_key(...)`, `.byoidc(...)` or `.oauth()`. `AuthMethod` checks every credential rule when constructed, so an invalid combination fails before any network or browser activity. Its `repr()` never shows a secret or bearer token. (#290)
 - `confluent_sql.is_append_only(cursor)`: after `execute()`, a type guard (`typing.TypeGuard`) that is true when the statement yields plain rows. Inside `if is_append_only(cursor):` the cursor is typed `Cursor[tuple[Any, ...]]` (or `Cursor[dict[str, Any]]` for `as_dict=True`), so `for a, b in cursor.fetchall()` type-checks with no `isinstance` narrowing of rows or columns; the tuple elements are `Any` there, as in most DB-API drivers. There is no narrowing in the `else` branch. Raises `InterfaceError` if nothing has been executed. (#343)
 - `typing_extensions>=4.10.0` is now a declared runtime dependency on Python 3.11 and 3.12 only (it already arrived transitively via `httpx`'s `anyio`); Python 3.13+ uses `typing` directly. It supplies the `TypeVar` default that keeps a bare `Cursor` annotation meaning `Cursor[ResultRow]`. (#343)
 
 ### Changed - Breaking
 
-- Direct `Connection(...)` construction now takes `credentials=AuthParams(...)` in place of its 16 credential keyword arguments (`global_api_key` through `reauth`, including `auth`). There is no deprecation shim. Before: `Connection(env, "aws", "us-east-1", None, org, global_api_key=k, global_api_secret=s, timeouts=t)`; after: `Connection(env, "aws", "us-east-1", None, org, credentials=AuthParams(keys={KeyScope.GLOBAL: KeyPair(k, s)}), timeouts=t)`. `connect()` is unchanged, keeps its flat keywords, and is the recommended entry point. (#290)
+- Direct `Connection(...)` construction now takes a single `auth=AuthMethod...` value in place of its 16 credential keyword arguments (`global_api_key` through `reauth`, including the old string `auth`). There is no deprecation shim. Before: `Connection(env, "aws", "us-east-1", None, org, global_api_key=k, global_api_secret=s, timeouts=t)`; after: `Connection(env, "aws", "us-east-1", None, org, auth=AuthMethod.api_key({KeyScope.GLOBAL: (k, s)}), timeouts=t)`. `connect()` is unchanged, keeps its flat keywords, and is the recommended entry point. (#290)
 
 ### Changed
 
-- Credential errors are now always reported before the other argument errors (e.g. "Environment ID is required"), since they are raised while the `AuthParams` is built. (#290)
+- Credential errors are now always reported before the other argument errors (e.g. "Environment ID is required"), since they are raised while the `AuthMethod` is built. (#290)
 - `Cursor` is now generic over its row type, `Cursor[RowT_co]`, and `ChangeloggedRow` is generic over its row payload. `Connection.cursor()`, `closing_cursor()`, `streaming_cursor()` and `closing_streaming_cursor()` are overloaded on `as_dict` / `mode` so a type checker knows what `fetchone()` / `fetchall()` / iteration yield, e.g. `cursor()` is `Cursor[StatementResultTuple | ChangeloggedRow[StatementResultTuple]]` and `cursor(as_dict=True)` is `Cursor[dict[str, Any] | ChangeloggedRow[dict[str, Any]]]`, in both snapshot and streaming modes (a non-append-only statement, even a snapshot, yields `ChangeloggedRow`; narrow with `isinstance(row, ChangeloggedRow)` or `is_append_only(cursor)`, which also accepts a wide `Cursor[ResultRow]`). DDL modes are `Cursor[Never]`. A bare `Cursor` annotation still means the wide `Cursor[ResultRow]` (the type parameter has a default). Typing only apart from the additions above. `ResultRow` and `StatementResultTuple` are now exported. (#343)
 - `normalize_table_formats()` now returns `list[TableFormat]` (was `list[str]`; the members are `str`, and the wire output is unchanged), and `TableflowApi.enable()` / `update()` / `normalize_table_formats()` accept `Collection[TableFormat | str]`, e.g. `["ICEBERG"]`. Typing only. Code annotating the result as `list[str]` must now accept `list[TableFormat]` (`list` is invariant). (#343)
 - `SupportedPythonTypes` no longer spells `None` as `None.__class__`, which mypy evaluated as `Any`; mypy users get real row-element types now. (#343)
 
 ### Fixed
 
-- The credential value objects no longer expose API secrets in their `repr()`; key pairs are held as `KeyPair`, whose `repr` omits the secret. (#290)
+- The credential value objects no longer expose API secrets or the BYOIDC bearer token in their `repr()`; key pairs are held as `KeyPair`, whose `repr` omits the secret, and `AuthMethod` omits the token. (#290)
 
 ## 0.10.0, 2026-12-03
 

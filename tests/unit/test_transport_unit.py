@@ -18,7 +18,7 @@ import pytest
 
 from confluent_sql import InterfaceError, InternalError
 from confluent_sql.connect_options import DEFAULT_TIMEOUTS, Timeouts
-from confluent_sql.credentials import AuthParams, ConnectionCredentials, KeyPair, KeyScope
+from confluent_sql.credentials import AuthMethod, ConnectionCredentials, KeyPair, KeyScope
 from confluent_sql.transport import (
     CLOUD_INFERENCE_HINT,
     DEFAULT_CONTROLPLANE_ENDPOINT,
@@ -34,7 +34,7 @@ USER_AGENT = "transport-test/1.0"
 
 def _credentials() -> ConnectionCredentials:
     credentials = ConnectionCredentials()
-    credentials.configure_api_key_mode(AuthParams(keys={KeyScope.FLINK: KeyPair("fk", "fs")}))
+    credentials.configure_api_key_mode(AuthMethod(keys={KeyScope.FLINK: KeyPair("fk", "fs")}))
     return credentials
 
 
