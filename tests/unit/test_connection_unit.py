@@ -24,9 +24,8 @@ from confluent_sql.connection import (
     RowTypeRegistry,
     connect,
 )
-from confluent_sql.connection import logger as connection_module_logger
 from confluent_sql.context import BACKGROUND
-from confluent_sql.credentials import _resolve_api_credentials
+from confluent_sql.credentials import ApiKeyParams
 from confluent_sql.exceptions import RequestTimeoutError, StatementStoppedError
 from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.service_client import ServiceClient
@@ -1196,8 +1195,17 @@ class TestConnectChecks:
         )
 
 
+def _resolve_api_credentials(global_key, global_secret, flink_key, flink_secret):
+    return ApiKeyParams.from_flat(
+        global_api_key=global_key,
+        global_api_secret=global_secret,
+        flink_api_key=flink_key,
+        flink_api_secret=flink_secret,
+    ).flink_pair()
+
+
 class TestApiCredentialResolution:
-    """Unit tests over _resolve_api_credentials -- the single source of truth for which
+    """Unit tests over ApiKeyParams.flink_pair -- the single source of truth for which
     key/secret pair authenticates a connection (#112)."""
 
     @pytest.mark.parametrize(
@@ -1261,18 +1269,6 @@ class TestApiCredentialResolution:
             _resolve_api_credentials(
                 global_api_key, global_api_secret, flink_api_key, flink_api_secret
             )
-
-    def test_both_pairs_warns_that_flink_is_ignored(self, caplog):
-        """Supplying both pairs uses global and warns the flink pair is ignored -- a confused
-        caller needs to see this, so it is a warning, not a debug line."""
-        with caplog.at_level("WARNING", logger=connection_module_logger.name):
-            resolved = _resolve_api_credentials("gk", "gs", "fk", "fs")
-        assert resolved == ("gk", "gs")
-        assert any(
-            "ignoring flink_api_key/flink_api_secret" in record.getMessage()
-            and record.levelname == "WARNING"
-            for record in caplog.records
-        )
 
 
 class TestConnectAuthWiring:

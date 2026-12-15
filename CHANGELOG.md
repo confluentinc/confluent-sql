@@ -15,6 +15,10 @@ All notable changes to this dbapi driver will be documented in this file.
 - `normalize_table_formats()` now returns `list[TableFormat]` (was `list[str]`; the members are `str`, and the wire output is unchanged), and `TableflowApi.enable()` / `update()` / `normalize_table_formats()` accept `Collection[TableFormat | str]`, e.g. `["ICEBERG"]`. Typing only. Code annotating the result as `list[str]` must now accept `list[TableFormat]` (`list` is invariant). (#343)
 - `SupportedPythonTypes` no longer spells `None` as `None.__class__`, which mypy evaluated as `Any`; mypy users get real row-element types now. (#343)
 
+### Fixed
+
+- The credential value objects no longer expose API secrets in their `repr()`; key pairs are held as `KeyPair`, whose `repr` omits the secret. (#290)
+
 ## 0.10.0, 2026-12-03
 
 ### Added

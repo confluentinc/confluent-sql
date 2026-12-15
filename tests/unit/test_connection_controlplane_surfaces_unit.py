@@ -235,7 +235,7 @@ class TestMissingCredentials:
 
         message = str(exc_info.value)
         assert surface.value.subject in message
-        assert surface.value.key_pair in message
+        assert surface.value.key_params in message
         assert "neither was supplied" in message
 
     def test_a_missing_credential_does_not_affect_other_surfaces(self) -> None:

@@ -36,7 +36,7 @@ def _credentials() -> ConnectionCredentials:
     credentials = ConnectionCredentials()
     credentials.configure_api_key_mode(
         byoidc=ByoidcParams(None, None),
-        keys=ApiKeyParams(flink_api_key="fk", flink_api_secret="fs"),
+        keys=ApiKeyParams.from_flat(flink_api_key="fk", flink_api_secret="fs"),
     )
     return credentials
 
