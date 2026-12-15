@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from math import isnan
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, get_args
 
 import pytest
 
@@ -21,6 +21,7 @@ from confluent_sql.types import (
     DecimalConverter,
     FloatConverter,
     IntegerConverter,
+    IsDataclass,
     MapConverter,
     MultisetConverter,
     NullResultConverter,
@@ -30,6 +31,7 @@ from confluent_sql.types import (
     SqlNone,
     SqlNoneConverter,
     StringConverter,
+    SupportedPythonTypes,
     TimeConverter,
     TimestampConverter,
     VarBinaryConverter,
@@ -2283,3 +2285,16 @@ class TestSqlNone:
         for type_name in ["DATE", "ARRAY<INTEGER>", "ROW<f1 INT>"]:
             sql_none = SqlNone(type_name)
             assert sql_none._flink_type_name == type_name
+
+
+def test_supported_python_types_includes_none() -> None:
+    """`None` is spelled so mypy can evaluate it (`None.__class__` reads as Any to mypy)."""
+    assert type(None) in get_args(SupportedPythonTypes)
+
+
+def test_supported_python_types_includes_row_and_variant_results() -> None:
+    """Values the converters really return: ROW dataclasses (IsDataclass) and VARIANT's
+    UndecodableVariant."""
+    members = get_args(SupportedPythonTypes)
+    assert IsDataclass in members
+    assert UndecodableVariant in members
