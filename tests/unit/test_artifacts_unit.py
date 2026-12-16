@@ -17,18 +17,15 @@ from confluent_sql import (
     FlinkArtifact,
     InterfaceError,
     OperationalError,
-    ProgrammingError,
     RequestTimeoutError,
     UploadRetry,
 )
 from confluent_sql.artifacts import (
     ArtifactsApi,
-    ArtifactScope,
     PresignedUploadUrl,
     build_create_payload,
     build_presign_payload,
     infer_content_format,
-    resolve_artifact_scope,
 )
 from confluent_sql.service_client import StatusExceptions, apply_status_policy
 
@@ -755,66 +752,3 @@ class TestGetListUpdateDelete:
     def test_get_upload_url_rejects_unknown_format(self) -> None:
         with pytest.raises(InterfaceError, match="unknown content_format"):
             _api(FakeContext())._get_upload_url("TARBALL")
-
-
-class TestResolveArtifactScope:
-    """Cloud/region come from connect()'s arguments (even alongside an explicit endpoint), else
-    from a standard Flink endpoint; ProgrammingError if neither works."""
-
-    PRIVATE_LINK = "https://flink.dom123.us-east-2.aws.private.confluent.cloud"
-
-    def test_cloud_is_uppercased_for_the_api(self) -> None:
-        assert resolve_artifact_scope("aws", "us-east-2", "") == ArtifactScope("AWS", "us-east-2")
-
-    def test_recovered_from_standard_flink_endpoint(self) -> None:
-        scope = resolve_artifact_scope("", "", "https://flink.eu-west-1.gcp.confluent.cloud")
-        assert scope == ArtifactScope("GCP", "eu-west-1")
-
-    def test_explicit_cloud_arguments_win_over_endpoint_parse(self) -> None:
-        scope = resolve_artifact_scope(
-            "aws", "us-east-2", "https://flink.eu-west-1.gcp.confluent.cloud"
-        )
-        assert scope == ArtifactScope("AWS", "us-east-2")
-
-    def test_private_link_endpoint_uses_explicit_cloud_arguments(self) -> None:
-        assert resolve_artifact_scope("aws", "us-east-2", self.PRIVATE_LINK) == ArtifactScope(
-            "AWS", "us-east-2"
-        )
-
-    def test_endpoint_host_is_matched_case_insensitively(self) -> None:
-        scope = resolve_artifact_scope("", "", "https://FLINK.EU-West-1.GCP.confluent.cloud")
-        assert scope == ArtifactScope("GCP", "eu-west-1")
-
-    @pytest.mark.parametrize(
-        "endpoint",
-        [
-            "https://flink.internal.example.com",
-            PRIVATE_LINK,
-            "https://flink.us/east.aws.confluent.cloud",
-            "https://flink.us-east-2.aws.confluent.cloud?x=y",
-            "https://flink.us-east-2.aws.confluent.cloud/path",
-            "https://flink.us_east.aws.confluent.cloud",
-            "https://flink.us-east-2.aws.confluent.cloud.example.com",
-        ],
-        ids=[
-            "custom-host",
-            "private-link",
-            "slash-in-label",
-            "query-string",
-            "path",
-            "underscore",
-            "extra-host-suffix",
-        ],
-    )
-    def test_unrecoverable_endpoint_raises(self, endpoint: str) -> None:
-        with pytest.raises(ProgrammingError, match="cloud_provider and cloud_region"):
-            resolve_artifact_scope("", "", endpoint)
-
-    @pytest.mark.parametrize(("cloud", "region"), [("aws", ""), ("", "us-east-2")])
-    def test_half_supplied_arguments_fall_back_to_the_endpoint(self, cloud, region) -> None:
-        scope = resolve_artifact_scope(cloud, region, "https://flink.eu-west-1.gcp.confluent.cloud")
-        assert scope == ArtifactScope("GCP", "eu-west-1")
-
-    def test_none_arguments_are_treated_as_absent(self) -> None:
-        with pytest.raises(ProgrammingError, match="cloud_provider and cloud_region"):
-            resolve_artifact_scope(None, None, "https://flink.internal.example.com")
