@@ -14,9 +14,9 @@ credential-bearing `connect()` parameters.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal
 
@@ -48,191 +48,166 @@ class ByoidcParams:
         return bool(self.external_access_token or self.identity_pool_id)
 
 
+class KeyScope(Enum):
+    """The API key/secret pairs a connection can carry. The value is the `connect()` kwarg prefix
+    (`f"{value}_api_key"` / `f"{value}_api_secret"`)."""
+
+    GLOBAL = "global"
+    """Reaches every route the driver touches: Flink, Tableflow, Connect, Artifacts, and the
+    CMK / organization lookups."""
+    FLINK = "flink"
+    """Flink data plane only."""
+    TABLEFLOW = "tableflow"
+    """Tableflow routes only."""
+    CONNECT = "connect"
+    """Connect (connector) routes only."""
+    CLOUD = "cloud"
+    """Artifacts routes only."""
+
+    @property
+    def param_names(self) -> str:
+        """The scope's `connect()` parameter names, e.g. "flink_api_key/flink_api_secret"."""
+        return f"{self.value}_api_key/{self.value}_api_secret"
+
+
+_API_KEY_SCOPE_LIST = "/".join(scope.value for scope in KeyScope)
+"""The scope names as spelled in the mutual-exclusion error messages."""
+
+
 @dataclass(frozen=True)
-class ApiKeyParams:
-    """Every API key/secret parameter of `connect()`, as supplied (empty strings count as absent).
+class KeyPair:
+    """One API key and its secret, as supplied (empty strings count as absent)."""
 
-    Built once at the top of `Connection.__init__` so the credential-bearing parameters travel as
-    one value rather than being re-spelled at every hop. Holds no validation of its own; the pair
-    rules live in the `*_pair` properties and `_resolve_*` helpers. A new key pair is a new field
-    pair here (and its own `*_pair` property), not a new argument at every call site.
-    """
-
-    global_api_key: str | None = None
-    global_api_secret: str | None = None
-    flink_api_key: str | None = None
-    flink_api_secret: str | None = None
-    tableflow_api_key: str | None = None
-    tableflow_api_secret: str | None = None
-    connect_api_key: str | None = None
-    connect_api_secret: str | None = None
-    cloud_api_key: str | None = None
-    cloud_api_secret: str | None = None
+    key: str | None = None
+    secret: str | None = field(default=None, repr=False)
 
     @property
     def any_supplied(self) -> bool:
-        """True if any key or secret parameter is non-empty -- what makes API-key credentials
-        mutually exclusive with BYOIDC and oauth."""
-        # Every field of this class is a key or a secret; a field that isn't would be wrongly
-        # counted here. test_every_field_is_a_key_or_secret... enforces that.
-        return any(getattr(self, field.name) for field in fields(self))
+        """True if either half is non-empty, even a half-supplied pair."""
+        return bool(self.key or self.secret)
+
+    def complete(self, scope: KeyScope) -> tuple[str, str] | None:
+        """The (key, secret) tuple, or None if neither half is supplied.
+
+        Raises:
+            InterfaceError: If only one half is supplied. `scope` names the pair in the message.
+        """
+        if self.key and self.secret:
+            return (self.key, self.secret)
+        if self.any_supplied:
+            raise InterfaceError(
+                f"{scope.value}_api_key and {scope.value}_api_secret must be provided together"
+            )
+        return None
+
+
+@dataclass(frozen=True)
+class ApiKeyParams:
+    """Every API key pair `connect()` accepts, as supplied (empty strings count as absent).
+
+    Holds no validation at construction; the pair rules live in `pair_for` and `flink_pair`. A new
+    key pair is a new `KeyScope` member, not a new field here.
+    """
+
+    pairs: Mapping[KeyScope, KeyPair] = field(default_factory=dict)
+
+    @classmethod
+    def from_flat(
+        cls,
+        *,
+        global_api_key: str | None = None,
+        global_api_secret: str | None = None,
+        flink_api_key: str | None = None,
+        flink_api_secret: str | None = None,
+        tableflow_api_key: str | None = None,
+        tableflow_api_secret: str | None = None,
+        connect_api_key: str | None = None,
+        connect_api_secret: str | None = None,
+        cloud_api_key: str | None = None,
+        cloud_api_secret: str | None = None,
+    ) -> ApiKeyParams:
+        """Build from `connect()`'s flat kwargs. Temporary: goes away with `AuthParams`."""
+        return cls(
+            {
+                KeyScope.GLOBAL: KeyPair(global_api_key, global_api_secret),
+                KeyScope.FLINK: KeyPair(flink_api_key, flink_api_secret),
+                KeyScope.TABLEFLOW: KeyPair(tableflow_api_key, tableflow_api_secret),
+                KeyScope.CONNECT: KeyPair(connect_api_key, connect_api_secret),
+                KeyScope.CLOUD: KeyPair(cloud_api_key, cloud_api_secret),
+            }
+        )
+
+    def _pair(self, scope: KeyScope) -> KeyPair:
+        return self.pairs.get(scope, KeyPair())
+
+    @property
+    def any_supplied(self) -> bool:
+        """True if any key or secret is non-empty -- what makes API-key credentials mutually
+        exclusive with BYOIDC and oauth."""
+        return any(pair.any_supplied for pair in self.pairs.values())
 
     @property
     def has_global_material(self) -> bool:
         """True if either half of the global pair is non-empty, even a half-supplied pair. The
         distinction from `global_pair` matters: a half-supplied pair is a credential mistake to be
         reported as such, not a reason to mis-diagnose some other omission."""
-        return bool(self.global_api_key) or bool(self.global_api_secret)
+        return self._pair(KeyScope.GLOBAL).any_supplied
 
     @property
     def global_pair(self) -> tuple[str, str] | None:
         """The complete global (key, secret) pair, or None if either half is missing."""
-        if self.global_api_key and self.global_api_secret:
-            return (self.global_api_key, self.global_api_secret)
-        return None
+        pair = self._pair(KeyScope.GLOBAL)
+        return (pair.key, pair.secret) if pair.key and pair.secret else None
 
-    @property
-    def tableflow_pair(self) -> tuple[str, str] | None:
-        """The (key, secret) the Tableflow routes authenticate with: the complete global pair if
-        there is one, else the dedicated `tableflow_api_key/tableflow_api_secret` pair, else None.
+    def pair_for(self, scope: KeyScope | None) -> tuple[str, str] | None:
+        """The (key, secret) a control-plane surface authenticates with.
 
-        Unlike the other properties here this can raise: a half-supplied dedicated pair is
-        rejected rather than treated as absent (a complete global pair short-circuits that check).
-
-        Raises:
-            InterfaceError: If no complete global pair is supplied and the dedicated pair is
-                half-supplied.
-        """
-        return _resolve_service_credentials(
-            "tableflow",
-            self.global_api_key,
-            self.global_api_secret,
-            self.tableflow_api_key,
-            self.tableflow_api_secret,
-        )
-
-    @property
-    def connect_pair(self) -> tuple[str, str] | None:
-        """The (key, secret) the Connect routes authenticate with: the complete global pair if
-        there is one, else the dedicated `connect_api_key/connect_api_secret` pair, else None.
-
-        Unlike the other properties here this can raise: a half-supplied dedicated pair is
-        rejected rather than treated as absent (a complete global pair short-circuits that check).
+        A complete global pair covers every surface, so it wins -- and short-circuits validation
+        of the dedicated pair, so a usable global pair isn't tripped up by an incidental
+        half-supplied dedicated one (e.g. one leaked in from the environment). Otherwise the
+        surface's dedicated `scope` pair is used; `scope=None` means the surface takes only the
+        global key. Returns None when nothing usable exists, so the error can be deferred to the
+        first actual use of the surface rather than raised at connect() time.
 
         Raises:
             InterfaceError: If no complete global pair is supplied and the dedicated pair is
-                half-supplied.
+                half-supplied (key without secret, or vice versa).
         """
-        return _resolve_service_credentials(
-            "connect",
-            self.global_api_key,
-            self.global_api_secret,
-            self.connect_api_key,
-            self.connect_api_secret,
-        )
+        global_pair = self.global_pair
+        if global_pair is not None or scope is None:
+            return global_pair
+        return self._pair(scope).complete(scope)
 
-    @property
-    def cloud_pair(self) -> tuple[str, str] | None:
-        """The (key, secret) the Artifacts routes authenticate with: the complete global pair if
-        there is one, else the dedicated `cloud_api_key/cloud_api_secret` pair, else None.
+    def flink_pair_shadowed(self) -> bool:
+        """True if a complete global pair makes a complete Flink pair redundant (it is ignored)."""
+        flink = self._pair(KeyScope.FLINK)
+        return self.global_pair is not None and bool(flink.key and flink.secret)
 
-        Unlike the other properties here this can raise: a half-supplied dedicated pair is
-        rejected rather than treated as absent (a complete global pair short-circuits that check).
+    def flink_pair(self) -> tuple[str, str]:
+        """Pick the (key, secret) pair the Flink data plane authenticates with.
+
+        A 'global' Confluent Cloud API key works against every route this driver touches, whereas
+        a Flink-region key only works against Flink, so the global pair wins when both are
+        supplied. Pure: the "flink pair ignored" warning is issued by whoever builds the auth
+        (see `flink_pair_shadowed`), so validating twice can't warn twice. A half-supplied pair
+        (key without secret, or vice versa) is a configuration mistake worth surfacing rather than
+        silently treating as absent.
 
         Raises:
-            InterfaceError: If no complete global pair is supplied and the dedicated pair is
-                half-supplied.
+            InterfaceError: If either pair is half-supplied, or if neither pair is fully supplied.
         """
-        return _resolve_service_credentials(
-            "cloud",
-            self.global_api_key,
-            self.global_api_secret,
-            self.cloud_api_key,
-            self.cloud_api_secret,
-        )
+        global_pair = self._pair(KeyScope.GLOBAL).complete(KeyScope.GLOBAL)
+        flink_pair = self._pair(KeyScope.FLINK).complete(KeyScope.FLINK)
 
+        if global_pair:
+            return global_pair
 
-def _resolve_api_credentials(
-    global_api_key: str | None,
-    global_api_secret: str | None,
-    flink_api_key: str | None,
-    flink_api_secret: str | None,
-) -> tuple[str, str]:
-    """Pick the (key, secret) pair a connection authenticates with.
+        if flink_pair:
+            return flink_pair
 
-    A 'global' Confluent Cloud API key works against every route this driver touches (Flink
-    today, Tableflow and friends later), whereas a Flink-region key only works against Flink.
-    The global pair therefore wins when both are supplied. Either pair may be omitted, but a
-    half-supplied pair (key without secret, or vice versa) is a configuration mistake worth
-    surfacing rather than silently treating as absent.
-
-    Empty strings count as absent (matching how the rest of connect() treats blank parameters).
-
-    Raises:
-        InterfaceError: If either pair is half-supplied, or if neither pair is fully supplied.
-    """
-    global_key, global_secret = global_api_key or "", global_api_secret or ""
-    flink_key, flink_secret = flink_api_key or "", flink_api_secret or ""
-
-    if bool(global_key) != bool(global_secret):
-        raise InterfaceError("global_api_key and global_api_secret must be provided together")
-    if bool(flink_key) != bool(flink_secret):
-        raise InterfaceError("flink_api_key and flink_api_secret must be provided together")
-
-    if global_key:
-        if flink_key:
-            logger.warning(
-                "Both global and Flink API credentials provided; using the global credentials "
-                "and ignoring flink_api_key/flink_api_secret."
-            )
-        return (global_key, global_secret)
-
-    if flink_key:
-        return (flink_key, flink_secret)
-
-    raise InterfaceError(
-        "Either global_api_key/global_api_secret or flink_api_key/flink_api_secret must be provided"
-    )
-
-
-def _resolve_service_credentials(
-    config_prefix: str,
-    global_api_key: str | None,
-    global_api_secret: str | None,
-    service_api_key: str | None,
-    service_api_secret: str | None,
-) -> tuple[str, str] | None:
-    """Pick the (key, secret) pair a control-plane service's routes authenticate with.
-
-    `service` names the dedicated pair ("tableflow", "connect", "cloud") in error messages. A
-    complete global pair covers every route, so it wins. Otherwise the service's dedicated pair is
-    used. Returns None when neither is available, so the error can be deferred to the first actual
-    use of the service rather than raised at connect() time.
-
-    A global key without its secret doesn't count as a global pair: it falls through to the
-    dedicated pair (the half-supplied global pair itself is rejected by _resolve_api_credentials,
-    which always runs for API-key connections).
-
-    Raises:
-        InterfaceError: If no complete global pair is supplied and the dedicated pair is
-            half-supplied (key without secret, or vice versa).
-    """
-    global_key, global_secret = global_api_key or "", global_api_secret or ""
-    key, secret = service_api_key or "", service_api_secret or ""
-
-    # A complete global pair wins and covers everything, so short-circuit before validating the
-    # dedicated pair: a caller who supplied a usable global pair shouldn't be tripped up by an
-    # incidental half-supplied dedicated pair (e.g. one leaked in from the environment).
-    if global_key and global_secret:
-        return (global_key, global_secret)
-
-    if bool(key) != bool(secret):
         raise InterfaceError(
-            f"{config_prefix}_api_key and {config_prefix}_api_secret must be provided together"
+            f"Either {KeyScope.GLOBAL.param_names} or {KeyScope.FLINK.param_names} must be provided"
         )
-    if key:
-        return (key, secret)
-    return None
 
 
 def _resolve_flink_auth(byoidc: ByoidcParams, keys: ApiKeyParams) -> tuple[httpx.Auth, bool]:
@@ -242,7 +217,7 @@ def _resolve_flink_auth(byoidc: ByoidcParams, keys: ApiKeyParams) -> tuple[httpx
     customer-minted external token on Flink requests instead of using HTTP Basic auth. BYOIDC and
     API-key auth are mutually exclusive, and (like the key/secret pairs) the two BYOIDC parameters
     must be supplied together. In API-key mode the (key, secret) selection is delegated to
-    _resolve_api_credentials.
+    ApiKeyParams.flink_pair.
 
     Empty strings count as absent, matching the rest of connect()'s parameter handling.
 
@@ -262,14 +237,17 @@ def _resolve_flink_auth(byoidc: ByoidcParams, keys: ApiKeyParams) -> tuple[httpx
         if keys.any_supplied:
             raise InterfaceError(
                 "external_access_token cannot be combined with API key credentials "
-                "(global/flink/tableflow/connect/cloud); BYOIDC bearer-token auth and API-key auth "
+                f"({_API_KEY_SCOPE_LIST}); BYOIDC bearer-token auth and API-key auth "
                 "are mutually exclusive."
             )
         return FlinkBearerAuth(bearer_token=token, identity_pool_id=pool), True
 
-    auth_key, auth_secret = _resolve_api_credentials(
-        keys.global_api_key, keys.global_api_secret, keys.flink_api_key, keys.flink_api_secret
-    )
+    auth_key, auth_secret = keys.flink_pair()
+    if keys.flink_pair_shadowed():
+        logger.warning(
+            "Both global and Flink API credentials provided; using the global credentials "
+            "and ignoring flink_api_key/flink_api_secret."
+        )
     return httpx.BasicAuth(username=auth_key, password=auth_secret), False
 
 
@@ -286,28 +264,32 @@ class _SurfaceSpec:
     """Names the surface in error messages."""
     plural: bool
     """Whether `subject` takes plural verb agreement ("Connectors are", "Tableflow is")."""
-    key_pair: str
-    """The dedicated key/secret parameter names that authenticate it when no global key is given."""
+    dedicated: KeyScope | None
+    """The dedicated key pair that authenticates it when no global key is given; None for routes
+    that take only the global key (or an oauth login), never a dedicated one."""
     log_body: bool = True
     """False for responses carrying secrets."""
-    global_only: bool = False
-    """True for routes that take only the global key (or an oauth login), never a dedicated one."""
+
+    @property
+    def global_only(self) -> bool:
+        return self.dedicated is None
+
+    @property
+    def key_params(self) -> str:
+        """Parameter names of the pair that authenticates it (global if global-only)."""
+        return (self.dedicated or KeyScope.GLOBAL).param_names
 
 
 class ControlPlaneSurface(Enum):
     """The control-plane API surfaces, which share one host and one `ServiceClient` and differ only
     in the credential each request carries (see `ConnectionCredentials.for_surface`)."""
 
-    TABLEFLOW = _SurfaceSpec("Tableflow", False, "tableflow_api_key/tableflow_api_secret")
-    CONNECT = _SurfaceSpec("Connectors", True, "connect_api_key/connect_api_secret")
-    ARTIFACTS = _SurfaceSpec("Artifacts", True, "cloud_api_key/cloud_api_secret", log_body=False)
+    TABLEFLOW = _SurfaceSpec("Tableflow", False, KeyScope.TABLEFLOW)
+    CONNECT = _SurfaceSpec("Connectors", True, KeyScope.CONNECT)
+    ARTIFACTS = _SurfaceSpec("Artifacts", True, KeyScope.CLOUD, log_body=False)
     """Never logs response bodies: the presign response carries a live upload URL."""
-    CMK = _SurfaceSpec(
-        "Kafka cluster lookups", True, "global_api_key/global_api_secret", global_only=True
-    )
-    ORGANIZATION = _SurfaceSpec(
-        "Organization lookups", True, "global_api_key/global_api_secret", global_only=True
-    )
+    CMK = _SurfaceSpec("Kafka cluster lookups", True, None)
+    ORGANIZATION = _SurfaceSpec("Organization lookups", True, None)
 
 
 def resolve_oauth_config(
@@ -357,7 +339,7 @@ def resolve_oauth_config(
     if keys.any_supplied:
         raise InterfaceError(
             "auth='oauth' cannot be combined with API key credentials "
-            "(global/flink/tableflow/connect/cloud); interactive OAuth and API-key auth are "
+            f"({_API_KEY_SCOPE_LIST}); interactive OAuth and API-key auth are "
             "mutually exclusive."
         )
     return oauth_config if oauth_config is not None else PROD
@@ -420,7 +402,7 @@ class ConnectionCredentials:
         """Resolve the non-oauth modes: BYOIDC if the token pair is given, else API key.
 
         `_resolve_flink_auth` validates the BYOIDC pair and its mutual exclusion with every API-key
-        parameter *before* `_resolve_service_credentials` runs, so BYOIDC mode never reaches (and
+        parameter *before* `pair_for` runs, so BYOIDC mode never reaches (and
         never trips) the "either global or flink" API-key check. In BYOIDC mode every key
         parameter is empty by construction, so the control-plane resolvers below return None and
         the control plane fails closed -- see `for_surface`'s `_byoidc` branch.
@@ -429,13 +411,9 @@ class ConnectionCredentials:
             InterfaceError: On any malformed or conflicting credential parameters.
         """
         self._flink_auth, self._byoidc = _resolve_flink_auth(byoidc, keys)
-        global_pair = keys.global_pair
         self._surface_auth = {
-            ControlPlaneSurface.TABLEFLOW: _basic_auth(keys.tableflow_pair),
-            ControlPlaneSurface.CONNECT: _basic_auth(keys.connect_pair),
-            ControlPlaneSurface.ARTIFACTS: _basic_auth(keys.cloud_pair),
-            ControlPlaneSurface.CMK: _basic_auth(global_pair),
-            ControlPlaneSurface.ORGANIZATION: _basic_auth(global_pair),
+            surface: _basic_auth(keys.pair_for(surface.value.dedicated))
+            for surface in ControlPlaneSurface
         }
         self._oauth_provider = None
 
@@ -477,7 +455,7 @@ class ConnectionCredentials:
         if auth is not None:
             return auth
         spec = surface.value
-        accepted = spec.key_pair if spec.global_only else f"global or {spec.key_pair}"
+        accepted = spec.key_params if spec.global_only else f"global or {spec.key_params}"
         if self._byoidc:
             raise ProgrammingError(
                 f"{spec.subject} {'are' if spec.plural else 'is'} not reachable with a BYOIDC "
@@ -487,11 +465,11 @@ class ConnectionCredentials:
         verb = "require" if spec.plural else "requires"
         if spec.global_only:
             raise ProgrammingError(
-                f"{spec.subject} {verb} a global API key ({spec.key_pair}) or auth='oauth'; "
+                f"{spec.subject} {verb} a global API key ({spec.key_params}) or auth='oauth'; "
                 "neither was supplied to connect()."
             )
         raise ProgrammingError(
-            f"{spec.subject} {verb} a global API key or a {spec.key_pair} pair; neither was "
+            f"{spec.subject} {verb} a global API key or a {spec.key_params} pair; neither was "
             "supplied to connect()."
         )
 

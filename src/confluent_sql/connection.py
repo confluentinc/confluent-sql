@@ -543,7 +543,7 @@ class Connection:
         # as simply and early as possible before we might complain about lesser issues.
         # The credential-bearing parameters travel as two values from here on, not twelve keywords.
         byoidc = ByoidcParams(external_access_token, identity_pool_id)
-        keys = ApiKeyParams(
+        keys = ApiKeyParams.from_flat(
             global_api_key=global_api_key,
             global_api_secret=global_api_secret,
             flink_api_key=flink_api_key,

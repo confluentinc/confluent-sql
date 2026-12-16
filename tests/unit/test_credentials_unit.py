@@ -8,7 +8,7 @@ covered by the `test_connection_*_unit.py` modules; this file drives the collabo
 
 from __future__ import annotations
 
-import dataclasses
+import inspect
 from unittest.mock import Mock, patch
 
 import httpx
@@ -22,11 +22,15 @@ from confluent_sql import (
     ReauthenticationRequired,
 )
 from confluent_sql.auth import FlinkBearerAuth
+from confluent_sql.connection import connect
 from confluent_sql.credentials import (
+    _API_KEY_SCOPE_LIST,
     ApiKeyParams,
     ByoidcParams,
     ConnectionCredentials,
     ControlPlaneSurface,
+    KeyPair,
+    KeyScope,
     resolve_oauth_config,
 )
 
@@ -41,7 +45,8 @@ def _api_key_auth(
     """A `ConnectionCredentials` configured from flat keywords, the way `Connection` spells them."""
     auth = ConnectionCredentials()
     auth.configure_api_key_mode(
-        byoidc=ByoidcParams(external_access_token, identity_pool_id), keys=ApiKeyParams(**keys)
+        byoidc=ByoidcParams(external_access_token, identity_pool_id),
+        keys=ApiKeyParams.from_flat(**keys),
     )
     return auth
 
@@ -202,21 +207,63 @@ class TestReauthRaises:
         assert auth.reauth_policy == "auto"
 
 
-ALL_KEY_FIELDS = [field.name for field in dataclasses.fields(ApiKeyParams)]
+DEDICATED_SCOPES = [scope for scope in KeyScope if scope not in (KeyScope.GLOBAL, KeyScope.FLINK)]
+
+
+def _flat(scope: KeyScope, key: str | None = "k", secret: str | None = "s") -> ApiKeyParams:
+    return ApiKeyParams({scope: KeyPair(key, secret)})
+
+
+class TestKeyScope:
+    def test_param_names_are_spelled_from_the_prefix(self) -> None:
+        assert KeyScope.FLINK.param_names == "flink_api_key/flink_api_secret"
+
+    def test_scope_list_matches_the_documented_spelling(self) -> None:
+        # Pins the order the mutual-exclusion messages spell out; reordering the enum breaks it.
+        assert _API_KEY_SCOPE_LIST == "global/flink/tableflow/connect/cloud"
+
+    def test_every_scope_is_a_connect_kwarg_prefix(self) -> None:
+        parameters = inspect.signature(connect).parameters
+        for scope in KeyScope:
+            assert f"{scope.value}_api_key" in parameters
+            assert f"{scope.value}_api_secret" in parameters
+
+
+class TestKeyPair:
+    def test_repr_hides_the_secret(self) -> None:
+        assert "hunter2" not in repr(KeyPair("the-key", "hunter2"))
+        assert "hunter2" not in repr(ApiKeyParams({KeyScope.GLOBAL: KeyPair("k", "hunter2")}))
+
+    @pytest.mark.parametrize(
+        ("key", "secret", "expected"),
+        [("k", "s", ("k", "s")), (None, None, None), ("", "", None)],
+    )
+    def test_complete_pair_or_nothing(self, key, secret, expected) -> None:
+        assert KeyPair(key, secret).complete(KeyScope.CLOUD) == expected
+
+    @pytest.mark.parametrize("scope", list(KeyScope))
+    @pytest.mark.parametrize(("key", "secret"), [("k", None), ("k", ""), (None, "s"), ("", "s")])
+    def test_half_pair_raises_naming_the_scope(self, scope, key, secret) -> None:
+        with pytest.raises(
+            InterfaceError,
+            match=f"^{scope.value}_api_key and {scope.value}_api_secret must be provided together$",
+        ):
+            KeyPair(key, secret).complete(scope)
 
 
 class TestApiKeyParams:
-    def test_every_field_is_a_key_or_secret_and_all_default_to_absent(self) -> None:
-        assert len(ALL_KEY_FIELDS) == 10
-        assert all(name.endswith(("_api_key", "_api_secret")) for name in ALL_KEY_FIELDS)
+    def test_empty_supplies_nothing(self) -> None:
         assert not ApiKeyParams().any_supplied
+        assert not ApiKeyParams.from_flat().any_supplied
 
-    @pytest.mark.parametrize("name", ALL_KEY_FIELDS)
-    def test_any_one_field_counts_as_supplied(self, name: str) -> None:
-        assert ApiKeyParams(**{name: "x"}).any_supplied
+    @pytest.mark.parametrize("scope", list(KeyScope))
+    @pytest.mark.parametrize("half", ["key", "secret"])
+    def test_any_one_half_of_any_scope_counts_as_supplied(self, scope, half) -> None:
+        pair = KeyPair(**{half: "x"})
+        assert ApiKeyParams({scope: pair}).any_supplied
 
     def test_empty_strings_count_as_absent(self) -> None:
-        assert not ApiKeyParams(**dict.fromkeys(ALL_KEY_FIELDS, "")).any_supplied
+        assert not ApiKeyParams({scope: KeyPair("", "") for scope in KeyScope}).any_supplied
 
     @pytest.mark.parametrize(
         ("key", "secret", "material"),
@@ -225,36 +272,77 @@ class TestApiKeyParams:
     def test_global_material_is_either_half_of_the_pair(
         self, key: str | None, secret: str | None, material: bool
     ) -> None:
-        keys = ApiKeyParams(global_api_key=key, global_api_secret=secret)
+        keys = ApiKeyParams.from_flat(global_api_key=key, global_api_secret=secret)
 
         assert keys.has_global_material is material
 
     def test_global_pair_needs_both_halves(self) -> None:
-        assert ApiKeyParams(**GLOBAL_KEY).global_pair == ("gk", "gs")
-        assert ApiKeyParams(global_api_key="gk").global_pair is None
+        assert ApiKeyParams.from_flat(**GLOBAL_KEY).global_pair == ("gk", "gs")
+        assert ApiKeyParams.from_flat(global_api_key="gk").global_pair is None
         assert ApiKeyParams().global_pair is None
 
-    def test_service_pairs_follow_the_global_then_dedicated_rule(self) -> None:
-        dedicated = ApiKeyParams(
-            tableflow_api_key="tk",
-            tableflow_api_secret="ts",
-            connect_api_key="ck",
-            connect_api_secret="cs",
-            cloud_api_key="ak",
-            cloud_api_secret="as",
-        )
-        assert dedicated.tableflow_pair == ("tk", "ts")
-        assert dedicated.connect_pair == ("ck", "cs")
-        assert dedicated.cloud_pair == ("ak", "as")
-        assert ApiKeyParams(**GLOBAL_KEY, **{"tableflow_api_key": "tk"}).tableflow_pair == (
-            "gk",
-            "gs",
-        )
-        assert ApiKeyParams().cloud_pair is None
+    @pytest.mark.parametrize("scope", DEDICATED_SCOPES)
+    def test_dedicated_pair_used_when_no_global(self, scope) -> None:
+        assert _flat(scope).pair_for(scope) == ("k", "s")
+        assert ApiKeyParams().pair_for(scope) is None
 
-    def test_half_supplied_dedicated_pair_raises_naming_the_service(self) -> None:
-        with pytest.raises(InterfaceError, match="connect_api_key and connect_api_secret"):
-            _ = ApiKeyParams(connect_api_key="ck").connect_pair
+    @pytest.mark.parametrize("scope", DEDICATED_SCOPES)
+    def test_complete_global_beats_dedicated_and_ignores_a_half_dedicated_pair(self, scope) -> None:
+        keys = ApiKeyParams({KeyScope.GLOBAL: KeyPair("gk", "gs"), scope: KeyPair("k", None)})
+        assert keys.pair_for(scope) == ("gk", "gs")
+
+    @pytest.mark.parametrize("scope", DEDICATED_SCOPES)
+    def test_half_dedicated_pair_raises_naming_the_scope(self, scope) -> None:
+        with pytest.raises(InterfaceError, match=f"{scope.value}_api_key and"):
+            _flat(scope, "k", None).pair_for(scope)
+
+    @pytest.mark.parametrize(("key", "secret"), [("gk", None), (None, "gs")])
+    def test_half_global_does_not_short_circuit(self, key, secret) -> None:
+        keys = ApiKeyParams(
+            {KeyScope.GLOBAL: KeyPair(key, secret), KeyScope.TABLEFLOW: KeyPair("k", "s")}
+        )
+        assert keys.pair_for(KeyScope.TABLEFLOW) == ("k", "s")
+
+    def test_global_only_surface_ignores_dedicated_pairs(self) -> None:
+        assert _flat(KeyScope.TABLEFLOW).pair_for(None) is None
+        assert ApiKeyParams.from_flat(**GLOBAL_KEY).pair_for(None) == ("gk", "gs")
+
+
+class TestFlinkPairWarning:
+    BOTH = ApiKeyParams.from_flat(**GLOBAL_KEY, **FLINK_KEY)
+
+    def test_flink_pair_is_pure_and_never_warns(self, caplog) -> None:
+        with caplog.at_level("WARNING"):
+            assert self.BOTH.flink_pair() == ("gk", "gs")
+            assert self.BOTH.flink_pair() == ("gk", "gs")
+        assert not caplog.records
+
+    @pytest.mark.parametrize(
+        ("keys", "shadowed"),
+        [
+            (BOTH, True),
+            (ApiKeyParams.from_flat(**GLOBAL_KEY), False),
+            (ApiKeyParams.from_flat(**FLINK_KEY), False),
+            (ApiKeyParams.from_flat(**GLOBAL_KEY, flink_api_key="fk"), False),
+        ],
+    )
+    def test_shadowed_only_when_both_pairs_complete(self, keys, shadowed) -> None:
+        assert keys.flink_pair_shadowed() is shadowed
+
+    def test_configuring_warns_exactly_once(self, caplog) -> None:
+        with caplog.at_level("WARNING"):
+            _api_key_auth(**GLOBAL_KEY, **FLINK_KEY)
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "ignoring flink_api_key/flink_api_secret" in warnings[0].getMessage()
+
+
+class TestSurfaceCoverage:
+    def test_every_surface_gets_a_credential_entry(self) -> None:
+        auth = _api_key_auth(**GLOBAL_KEY)
+
+        for surface in ControlPlaneSurface:
+            assert auth.for_surface(surface) is not None
 
 
 class TestResolveOAuthConfig:
@@ -280,10 +368,10 @@ class TestResolveOAuthConfig:
     def test_oauth_mode_returns_a_config(self) -> None:
         assert self._resolve("oauth") is not None
 
-    @pytest.mark.parametrize("name", ALL_KEY_FIELDS)
-    def test_oauth_rejects_any_single_api_key_parameter(self, name: str) -> None:
+    @pytest.mark.parametrize("scope", list(KeyScope))
+    def test_oauth_rejects_any_single_api_key_parameter(self, scope: KeyScope) -> None:
         with pytest.raises(InterfaceError, match="API key credentials"):
-            self._resolve(keys=ApiKeyParams(**{name: "x"}))
+            self._resolve(keys=_flat(scope, "x", "x"))
 
     @pytest.mark.parametrize("name", ["external_access_token", "identity_pool_id"])
     def test_oauth_rejects_either_byoidc_parameter(self, name: str) -> None:
