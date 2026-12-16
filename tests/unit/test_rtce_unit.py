@@ -296,7 +296,7 @@ class TestUpdate:
     def test_patches_description(self) -> None:
         api = _api()
         api._request = Mock(return_value=ok_response(_topic_body(phase="ACTIVE")))
-        api.update("orders", description="new", wait_for_active=False)
+        api.update("orders", description="new", wait_for_queryable=False)
         args, kwargs = api._request.call_args
         assert args[0] == f"{RESOURCE_PATH}/orders"
         assert kwargs["method"] == "PATCH"

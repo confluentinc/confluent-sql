@@ -71,6 +71,11 @@ class RtcePhase(ExtensibleEnum):
     UNKNOWN = "UNKNOWN"
 
 
+QUERYABLE_PHASES = (RtcePhase.ACTIVE, RtcePhase.DEGRADED)
+"""The phases in which a lightning table can be queried (DEGRADED: data updates may be delayed).
+What `RtceApi.update(wait_for_queryable=True)` waits for."""
+
+
 @dataclass
 class RtceTopicStatus:
     """Parsed server-only status; the raw dict is retained.
@@ -316,22 +321,23 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         table_name: str,
         *,
         description: str,
-        wait_for_active: bool = True,
+        wait_for_queryable: bool = True,
         timeout: float = 300,
     ) -> RtceTopic:
         """Update an enabled lightning table's description (the only mutable field).
 
         `PATCH /rtce/v1/rtce-topics/{topic_name}`. By default this blocks until the topic is
-        ACTIVE or DEGRADED. Unlike `enable`, DEGRADED counts as settled here: it is a property of
-        the data feed that a description change neither causes nor fixes, so waiting it out would
-        only time out an update that was applied.
+        queryable: ACTIVE or DEGRADED (`QUERYABLE_PHASES`). Unlike `enable`, which waits for
+        ACTIVE, DEGRADED counts as settled here: it is a property of the data feed that a
+        description change neither causes nor fixes, so waiting it out would only time out an
+        update that was applied.
 
         Args:
             table_name: The Flink table / Kafka topic name.
             description: The new description, 1 to 2048 characters.
-            wait_for_active: If True (default), poll until ACTIVE or DEGRADED, raising on FAILED.
-                If False, return as soon as the PATCH is accepted.
-            timeout: Maximum seconds to wait when wait_for_active is True.
+            wait_for_queryable: If True (default), poll until ACTIVE or DEGRADED, raising on
+                FAILED. If False, return as soon as the PATCH is accepted.
+            timeout: Maximum seconds to wait when wait_for_queryable is True.
 
         Raises:
             InterfaceError: If table_name or description is invalid.
@@ -350,9 +356,9 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         return self._patch_enablement(
             table_name,
             payload,
-            wait=wait_for_active,
+            wait=wait_for_queryable,
             timeout=timeout,
-            settled_phases=(RtcePhase.ACTIVE, RtcePhase.DEGRADED),
+            settled_phases=QUERYABLE_PHASES,
         )
 
     def disable(

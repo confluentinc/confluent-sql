@@ -843,9 +843,11 @@ rtce.update("orders", description="Orders and returns")
 ```
 
 `description` is the only mutable field (`cloud`, `region` and the table name are fixed at
-creation). Waits by default, like `enable()`, but settles on `ACTIVE` *or* `DEGRADED`: a degradation
-is about the data feed, which a description change neither causes nor fixes, so waiting it out would
-only time out an update that was applied. Raises `RtceTopicNotFoundError` if not enabled.
+creation). Blocks by default until the topic is queryable (`wait_for_queryable=True`, bounded by
+`timeout`): `ACTIVE` *or* `DEGRADED`, unlike `enable()`, which waits for `ACTIVE`. A degradation is
+about the data feed, which a description change neither causes nor fixes, so waiting it out would
+only time out an update that was applied. Pass `wait_for_queryable=False` to return as soon as the
+`PATCH` is accepted. Raises `RtceTopicNotFoundError` if not enabled.
 
 ### `disable()` — turn lightning tables off
 
