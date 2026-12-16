@@ -380,6 +380,7 @@ class TestResolveCloudScope:
             "https://flink.us-east-2.aws.confluent.cloud/path",
             "https://flink.us_east.aws.confluent.cloud",
             "https://flink.us-east-2.aws.confluent.cloud.example.com",
+            "https://flink.us-east-2.aws.confluent.cloud\n",
         ],
         ids=[
             "custom-host",
@@ -389,6 +390,7 @@ class TestResolveCloudScope:
             "path",
             "underscore",
             "extra-host-suffix",
+            "trailing-newline",
         ],
     )
     def test_unrecoverable_endpoint_raises(self, endpoint: str) -> None:

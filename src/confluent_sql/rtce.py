@@ -37,8 +37,9 @@ logger = logging.getLogger(__name__)
 MAX_DESCRIPTION_LENGTH = 2048
 """The API accepts a description of 1 to this many characters."""
 
-_TOPIC_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*$")
-"""`spec.topic_name` as the API validates it; narrower than a general Kafka topic name."""
+_TOPIC_NAME_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*")
+"""`spec.topic_name` as the API validates it; narrower than a general Kafka topic name. Always
+`fullmatch`ed: `$` would also accept a trailing newline."""
 
 
 class Fields:
@@ -190,7 +191,7 @@ def build_update_payload(
 
 
 def _validate_table_name(table_name: str) -> None:
-    if not isinstance(table_name, str) or not _TOPIC_NAME_RE.match(table_name):
+    if not isinstance(table_name, str) or not _TOPIC_NAME_RE.fullmatch(table_name):
         raise InterfaceError(
             f"Invalid table name {table_name!r} for a lightning table: it must start with a "
             "letter and contain only letters, digits and underscores."
@@ -213,8 +214,9 @@ class RtceApi(TableEnablementApi[RtceTopic]):
 
     `request` sends to the RTCE routes, authenticated for RTCE. The cloud and region are resolved
     (as for artifacts) on each `enable`, so a connection whose scope can't be determined still gets
-    its API and fails only when enabling needs it. A DEGRADED topic is not settled: waits keep
-    polling for ACTIVE.
+    its API and fails only when enabling needs it. A DEGRADED topic has not settled for `enable`
+    (the wait keeps polling for ACTIVE), but it has for `update`: a description change can't
+    repair a degradation, so waiting on one would only fail an update that succeeded.
     """
 
     RESOURCE_PATH = "/rtce/v1/rtce-topics"
@@ -247,11 +249,7 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         return RtceTopic.from_response(data)
 
     @staticmethod
-    def _name_of(enablement: RtceTopic) -> str:
-        return enablement.spec.topic_name
-
-    @staticmethod
-    def _failure_detail(enablement: RtceTopic) -> str:
+    def _status_detail(enablement: RtceTopic) -> str:
         status = enablement.status
         return " ".join(p for p in (status.error_message, status.resolution) if p)
 
@@ -323,7 +321,17 @@ class RtceApi(TableEnablementApi[RtceTopic]):
     ) -> RtceTopic:
         """Update an enabled lightning table's description (the only mutable field).
 
-        `PATCH /rtce/v1/rtce-topics/{topic_name}`.
+        `PATCH /rtce/v1/rtce-topics/{topic_name}`. By default this blocks until the topic is
+        ACTIVE or DEGRADED. Unlike `enable`, DEGRADED counts as settled here: it is a property of
+        the data feed that a description change neither causes nor fixes, so waiting it out would
+        only time out an update that was applied.
+
+        Args:
+            table_name: The Flink table / Kafka topic name.
+            description: The new description, 1 to 2048 characters.
+            wait_for_active: If True (default), poll until ACTIVE or DEGRADED, raising on FAILED.
+                If False, return as soon as the PATCH is accepted.
+            timeout: Maximum seconds to wait when wait_for_active is True.
 
         Raises:
             InterfaceError: If table_name or description is invalid.
@@ -339,7 +347,13 @@ class RtceApi(TableEnablementApi[RtceTopic]):
             environment_id=self._environment_id,
             kafka_cluster_id=self._resolve_kafka_cluster_id(),
         )
-        return self._patch_enablement(table_name, payload, wait=wait_for_active, timeout=timeout)
+        return self._patch_enablement(
+            table_name,
+            payload,
+            wait=wait_for_active,
+            timeout=timeout,
+            settled_phases=(RtcePhase.ACTIVE, RtcePhase.DEGRADED),
+        )
 
     def disable(
         self,

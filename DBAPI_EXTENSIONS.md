@@ -698,7 +698,7 @@ assert topic.phase is TableflowPhase.RUNNING   # blocked to RUNNING by default
 
 ```python
 topic = tableflow.get("orders")
-print(topic.phase)                       # TableflowPhase.PENDING / RUNNING / FAILED
+print(topic.phase)                       # PENDING / RUNNING / FAILED (a TableflowPhase)
 print(topic.spec.table_formats)          # [TableFormat.ICEBERG, ...]
 ```
 
@@ -785,14 +785,16 @@ the client with `Connection.get_rtce_api()` (peer to `get_tableflow_api()` and
 `get_artifacts_api()`). This covers turning enablement on and off and checking its status only; it
 does not query a lightning table. Like Tableflow, `table_name` is both the Flink table and its
 backing topic, with no escaping or casing translation, but it must start with a letter and contain
-only letters, digits and underscores.
+only letters, digits and underscores. That rule is the RTCE API's own, and narrower than Kafka's: a
+table named with hyphens or dots (`orders-v2`, `sales.orders`) can't be a lightning table, and the
+driver rejects such a name before sending anything.
 
 > **Credentials.** Lightning tables are a control-plane surface. They need a global API key, a
 > "Cloud resource management" key passed as `cloud_api_key`/`cloud_api_secret` (used only when no
-> global key is given; the same pair Artifacts uses), or an interactive `auth="oauth"` login. 
+> global key is given; the same pair Artifacts uses), or an interactive `auth="oauth"` login.
 > The connection also needs its cloud and region (from `cloud_provider`/`cloud_region`, inferred
 > from `database`, or a standard `https://flink.<region>.<cloud>.confluent.cloud` `endpoint`), and
-> the cluster id, as for Tableflow](#cluster-id-resolution); the account and region must have
+> the cluster id, [as for Tableflow](#cluster-id-resolution); the account and region must have
 > lightning tables enabled.
 
 ```python
@@ -815,7 +817,8 @@ assert topic.phase is RtcePhase.ACTIVE   # blocked to ACTIVE by default
   raising `OperationalError` on `FAILED` with the server's `error_message` and `resolution`. A
   `DEGRADED` topic (still queryable, but data updates may be delayed) is not treated as settled; the
   wait keeps polling for `ACTIVE`. Pass `wait_for_active=False` to return as soon as the create is
-  accepted (typically `PENDING`).
+  accepted (typically `PENDING`). A wait that times out names the last phase it saw and the server's
+  explanation of it, so a topic stuck in `DEGRADED` says so.
 - Raises `RtceTopicAlreadyExistsError` if already enabled (HTTP 409), `InterfaceError` for an invalid
   table name or description, or `ProgrammingError` if no credential is available or the cloud, region
   or cluster id can't be determined.
@@ -824,7 +827,7 @@ assert topic.phase is RtcePhase.ACTIVE   # blocked to ACTIVE by default
 
 ```python
 topic = rtce.get("orders")
-print(topic.phase)                  # RtcePhase.ACTIVE / DEGRADED / FAILED / ...
+print(topic.phase)                  # ACTIVE / DEGRADED / FAILED / ... (an RtcePhase)
 print(topic.status.message)         # a short reason, when the server gives one
 print(topic.status.error_message, topic.status.resolution)   # set for FAILED and DEGRADED
 ```
@@ -840,8 +843,9 @@ rtce.update("orders", description="Orders and returns")
 ```
 
 `description` is the only mutable field (`cloud`, `region` and the table name are fixed at
-creation). Waits for `ACTIVE` by default, like `enable()`; raises `RtceTopicNotFoundError` if not
-enabled.
+creation). Waits by default, like `enable()`, but settles on `ACTIVE` *or* `DEGRADED`: a degradation
+is about the data feed, which a description change neither causes nor fixes, so waiting it out would
+only time out an update that was applied. Raises `RtceTopicNotFoundError` if not enabled.
 
 ### `disable()` — turn lightning tables off
 

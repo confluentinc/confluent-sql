@@ -218,6 +218,27 @@ class TestEnable:
         with pytest.raises(OperationalError, match="topic gone.*recreate it"):
             api.enable("orders", description=DESCRIPTION)
 
+    def test_failed_without_detail_has_no_dangling_colon(self) -> None:
+        api = _api()
+        api._request = Mock(return_value=ok_response(_topic_body(phase="FAILED"), status_code=202))
+        with pytest.raises(OperationalError) as exc_info:
+            api.enable("orders", description=DESCRIPTION)
+        assert str(exc_info.value).endswith("transitioned to FAILED")
+
+    def test_timeout_names_the_last_phase_and_its_detail(self, mocker) -> None:
+        """A topic stuck DEGRADED times out, and the error says so rather than only 'did not
+        reach ACTIVE'."""
+        api = _api()
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
+        _no_sleep(mocker)
+        degraded = _topic_body(phase="DEGRADED", error_message="lagging", resolution="wait it out")
+        api._get_enablement = Mock(return_value=RtceTopic.from_response(degraded))  # type: ignore[method-assign]
+        expected = (
+            "did not reach ACTIVE within 300 seconds; last seen DEGRADED: lagging wait it out"
+        )
+        with pytest.raises(OperationalError, match=expected):
+            api.enable("orders", description=DESCRIPTION)
+
 
 class TestTableNameValidation:
     """Every method that puts the name in a URL rejects a malformed one before any request (so
@@ -233,7 +254,17 @@ class TestTableNameValidation:
     @pytest.mark.parametrize("call", CALLS)
     @pytest.mark.parametrize(
         "name",
-        ["", "1abc", "has-dash", "has space", "a.b", "orders#suffix", "orders?x=1", "a/../b"],
+        [
+            "",
+            "1abc",
+            "has-dash",
+            "has space",
+            "a.b",
+            "orders#suffix",
+            "orders?x=1",
+            "a/../b",
+            "orders\n",  # `$` alone would accept a trailing newline
+        ],
     )
     def test_malformed_name_is_rejected_before_any_request(self, call, name: str) -> None:
         api = _api(resolve_kafka_cluster_id=Mock(side_effect=AssertionError("no cluster lookup")))
@@ -276,6 +307,25 @@ class TestUpdate:
         api._request = failing_request(404)
         with pytest.raises(RtceTopicNotFoundError):
             api.update("orders", description="new")
+
+    def test_degraded_is_settled_for_an_update(self) -> None:
+        """A description change can't repair a degradation, so the update returns rather than
+        waiting out (and timing out on) an update that was applied."""
+        api = _api()
+        api._request = Mock(return_value=ok_response(_topic_body(phase="DEGRADED")))
+        api._get_enablement = Mock()  # type: ignore[method-assign]
+        assert api.update("orders", description="new").phase is RtcePhase.DEGRADED
+        api._get_enablement.assert_not_called()
+
+    def test_update_waits_out_pending_to_degraded(self, mocker) -> None:
+        api = _api()
+        api._request = Mock(return_value=ok_response(_topic_body(phase="PENDING")))
+        _no_sleep(mocker)
+        api._get_enablement = Mock(  # type: ignore[method-assign]
+            return_value=RtceTopic.from_response(_topic_body(phase="DEGRADED"))
+        )
+        assert api.update("orders", description="new").phase is RtcePhase.DEGRADED
+        api._get_enablement.assert_called_once()
 
     def test_description_is_validated(self) -> None:
         api = _api()

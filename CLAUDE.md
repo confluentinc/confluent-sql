@@ -18,8 +18,9 @@ Every HTTP request this driver makes goes through a `ServiceClient`
   `CMK`, `ORGANIZATION`) through `Connection._controlplane_request(surface, url, ...)`, which attaches
   that surface's credential (`ConnectionCredentials.for_surface`, in `credentials.py`, which owns the
   credential mode) and applies its logging rule
-  (Artifacts never logs response bodies: the presign response carries a live upload URL). Artifacts, RTCE,
-  CMK and organization lookups all take the global key or the one `cloud_api_key` pair (`KeyScope.CLOUD`). A new surface is a new enum member, not a new client.
+  (Artifacts never logs response bodies: the presign response carries a live upload URL).
+  Artifacts, RTCE, CMK and organization lookups all take the global key or the one `cloud_api_key`
+  pair (`KeyScope.CLOUD`). A new surface is a new enum member, not a new client.
 
 `ServiceClient.request(url, method="GET", raise_for_status=True, *, log_body=True, **kwargs)` is the
 only way to send a request, and it decides retry from the method, so callers pick the plane (and,

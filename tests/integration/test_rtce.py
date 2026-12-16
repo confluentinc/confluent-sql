@@ -13,10 +13,11 @@ enabled. In addition:
 - `cloud_key`: CONFLUENT_CLOUD_API_KEY/SECRET as the only control-plane credential, plus a Flink
   pair (CONFLUENT_FLINK_API_KEY/SECRET) for the data plane. The organization and Kafka cluster id
   are looked up with the cloud key itself (the same lookups a global key does).
-Set CONFLUENT_ORG_ID with either key if it sees several organizations.
 - `oauth`: opt-in like `test_oauth.py` (RUN_OAUTH_TESTS, one human browser login, `-n0`):
 
       RUN_OAUTH_TESTS=1 uv run pytest -n0 tests/integration/test_rtce.py
+
+Set CONFLUENT_ORG_ID with either key if it sees several organizations.
 """
 
 from __future__ import annotations
@@ -124,9 +125,11 @@ def test_enable_update_disable_arc(rtce_connection: Connection, rtce_table_name:
     an active lightning table.
     """
     conn, table = rtce_connection, rtce_table_name
-    conn.execute_snapshot_ddl(f"CREATE TABLE `{table}` (id INT, description STRING)")
     rtce = conn.get_rtce_api()
     try:
+        # Inside the try: the CREATE can succeed server-side and still raise here (its completion
+        # wait failing), and the table must not outlive the test.
+        conn.execute_snapshot_ddl(f"CREATE TABLE `{table}` (id INT, description STRING)")
         topic = rtce.enable(table, description="confluent-sql integration test")
         assert topic.phase is RtcePhase.ACTIVE
         assert topic.spec.topic_name == table

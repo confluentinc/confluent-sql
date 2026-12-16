@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import StrEnum
 from typing import ClassVar, Generic, Protocol, TypeVar
 from urllib.parse import quote
@@ -78,13 +78,9 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
 
     @staticmethod
     @abstractmethod
-    def _name_of(enablement: EnablementT) -> str:
-        """The table name of a parsed enablement."""
-
-    @staticmethod
-    @abstractmethod
-    def _failure_detail(enablement: EnablementT) -> str:
-        """The server's explanation for an enablement in the FAILED phase, for the error message."""
+    def _status_detail(enablement: EnablementT) -> str:
+        """The server's explanation of the enablement's current phase (why it is FAILED, DEGRADED,
+        ...), for error messages; empty when the server gives none."""
 
     # --- Steps
     def _enablement_params(self) -> dict[str, str]:
@@ -137,12 +133,19 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
             },
             error_prefix=f"Error enabling {self.LABEL}",
         )
-        return self._settle(self._parse_enablement(response.json()), wait, timeout)
+        return self._settle(table_name, self._parse_enablement(response.json()), wait, timeout)
 
     def _patch_enablement(
-        self, table_name: str, payload: StrAnyDict, *, wait: bool, timeout: float
+        self,
+        table_name: str,
+        payload: StrAnyDict,
+        *,
+        wait: bool,
+        timeout: float,
+        settled_phases: Sequence[StrEnum] | None = None,
     ) -> EnablementT:
-        """`PATCH {RESOURCE_PATH}/{table_name}`; 404 raises `NOT_FOUND_ERROR`."""
+        """`PATCH {RESOURCE_PATH}/{table_name}`; 404 raises `NOT_FOUND_ERROR`. `settled_phases`
+        widens what the wait accepts beyond `READY_PHASE` (see `_wait_for_ready`)."""
         logger.info(f"Updating {self.LABEL} for table '{table_name}'")
         response = self._request(
             self._path(table_name),
@@ -151,7 +154,9 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
             status_exceptions=self._not_found(table_name),
             error_prefix=f"Error updating {self.LABEL}",
         )
-        return self._settle(self._parse_enablement(response.json()), wait, timeout)
+        return self._settle(
+            table_name, self._parse_enablement(response.json()), wait, timeout, settled_phases
+        )
 
     def _delete_enablement(
         self, table_name: str, *, wait_for_removal: bool, timeout: float
@@ -170,43 +175,68 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
             self._wait_for_removal(table_name, timeout)
 
     # --- Waiting
-    def _settle(self, enablement: EnablementT, wait: bool, timeout: float) -> EnablementT:
-        return self._wait_for_ready(enablement, timeout) if wait else enablement
+    def _settle(
+        self,
+        table_name: str,
+        enablement: EnablementT,
+        wait: bool,
+        timeout: float,
+        settled_phases: Sequence[StrEnum] | None = None,
+    ) -> EnablementT:
+        if not wait:
+            return enablement
+        return self._wait_for_ready(table_name, enablement, timeout, settled_phases)
 
-    def _wait_for_ready(self, enablement: EnablementT, timeout: float) -> EnablementT:
-        """Poll until the enablement reaches `READY_PHASE`, refreshing via `_get_enablement`.
+    def _wait_for_ready(
+        self,
+        table_name: str,
+        enablement: EnablementT,
+        timeout: float,
+        settled_phases: Sequence[StrEnum] | None = None,
+    ) -> EnablementT:
+        """Poll until the enablement reaches a settled phase, refreshing via `_get_enablement`.
+
+        `settled_phases` defaults to just `READY_PHASE`; a caller for which another phase also
+        means "done" (an RTCE description update on a DEGRADED topic) widens it.
 
         Raises:
             OperationalError: If the enablement reaches `FAILED_PHASE` (with the server's
-                explanation), or if `READY_PHASE` is not reached within timeout.
+                explanation), or if no settled phase is reached within timeout (naming the last
+                phase seen, and the server's explanation of it, if any).
         """
+        settled = tuple(settled_phases or (self.READY_PHASE,))
 
         def raise_if_failed(candidate: EnablementT) -> None:
             if candidate.phase is self.FAILED_PHASE:
                 raise OperationalError(
-                    f"{self.LABEL} for '{self._name_of(candidate)}' transitioned to "
-                    f"{self.FAILED_PHASE}: {self._failure_detail(candidate)}".strip()
+                    f"{self.LABEL} for '{table_name}' transitioned to {self.FAILED_PHASE}"
+                    f"{self._detail_suffix(candidate)}"
                 )
 
         raise_if_failed(enablement)
-        if enablement.phase is self.READY_PHASE:
+        if enablement.phase in settled:
             return enablement
 
         def poll(ctx: Context) -> EnablementT | None:
             nonlocal enablement
-            enablement = self._get_enablement(self._name_of(enablement), ctx)
+            enablement = self._get_enablement(table_name, ctx)
             raise_if_failed(enablement)
-            return enablement if enablement.phase is self.READY_PHASE else None
+            return enablement if enablement.phase in settled else None
 
-        return poll_until(
-            poll,
-            timeout=timeout,
-            immediate=False,
-            on_timeout=lambda: OperationalError(
-                f"{self.LABEL} for '{self._name_of(enablement)}' did not reach {self.READY_PHASE} "
-                f"within {timeout} seconds"
-            ),
-        )
+        def timed_out() -> OperationalError:
+            targets = " or ".join(str(phase) for phase in settled)
+            return OperationalError(
+                f"{self.LABEL} for '{table_name}' did not reach {targets} within {timeout} "
+                f"seconds; last seen {enablement.phase}{self._detail_suffix(enablement)}"
+            )
+
+        return poll_until(poll, timeout=timeout, immediate=False, on_timeout=timed_out)
+
+    def _detail_suffix(self, enablement: EnablementT) -> str:
+        """`": <server's explanation>"`, or nothing when there is none, so a message never ends
+        in a dangling colon."""
+        detail = self._status_detail(enablement).strip()
+        return f": {detail}" if detail else ""
 
     def _wait_for_removal(self, table_name: str, timeout: float) -> None:
         """Poll `_get_enablement` until it 404s, confirming the enablement is gone.

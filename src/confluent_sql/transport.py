@@ -45,9 +45,10 @@ class CloudScope(NamedTuple):
     region: str
 
 
-# Both captured labels are plain DNS labels; hosts are case-insensitive.
+# Both captured labels are plain DNS labels; hosts are case-insensitive. Always `fullmatch`ed: `$`
+# would also accept a trailing newline.
 _FLINK_ENDPOINT_CLOUD_RE = re.compile(
-    r"^https://flink\.([a-z0-9-]+)\.([a-z0-9-]+)\.(?:private\.)?confluent\.cloud$",
+    r"https://flink\.([a-z0-9-]+)\.([a-z0-9-]+)\.(?:private\.)?confluent\.cloud",
     re.IGNORECASE,
 )
 
@@ -69,7 +70,7 @@ def resolve_cloud_scope(
     """
     cloud, region = cloud_provider, cloud_region
     if not (cloud and region):
-        match = _FLINK_ENDPOINT_CLOUD_RE.match(endpoint or "")
+        match = _FLINK_ENDPOINT_CLOUD_RE.fullmatch(endpoint or "")
         if match:
             region, cloud = (label.lower() for label in match.groups())
     if not (cloud and region):

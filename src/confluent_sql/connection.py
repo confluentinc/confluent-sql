@@ -192,9 +192,8 @@ def connect(  # noqa: PLR0913
             statement submission methods may still override or specify a compute pool id on a
             per-statement basis.
         cloud_provider: Cloud provider (e.g., "aws", "gcp", "azure"). Required if endpoint is not
-            provided, unless it can be inferred: with a global or cloud API key or
-            `auth="oauth"`, and
-            `database`, cloud_provider and cloud_region are read from that Kafka cluster via CMK
+            provided, unless it can be inferred: with a global or cloud API key or `auth="oauth"`,
+            and `database`, cloud_provider and cloud_region are read from that Kafka cluster via CMK
             during connect() (public endpoint only). Give neither, or only one (the other is
             filled in, and the one you gave is checked against the cluster:
             `ClusterMismatchError` if it disagrees). A complete pair is trusted, with no lookup.
@@ -1282,12 +1281,11 @@ class Connection:
         The connection's Confluent Cloud organization id.
 
         Always settled by the end of __init__: as supplied to connect()/Connection() if given;
-        otherwise, under a global or cloud API key (the only API-key modes that may omit it, #213),
-        inferred
-        right there via GET /org/v2/organizations (see _resolve_organization_id(), which raises
-        AmbiguousOrganizationError when the credential can reach more than one organization); and
-        under `auth="oauth"`, the organization of the process's login, which was checked by that
-        same listing when the login was made.
+        otherwise, under a global or cloud API key (the only API-key modes that may omit it,
+        #213), inferred right there via GET /org/v2/organizations (see
+        _resolve_organization_id(), which raises AmbiguousOrganizationError when the credential
+        can reach more than one organization); and under `auth="oauth"`, the organization of the
+        process's login, which was checked by that same listing when the login was made.
         """
         if self._organization_id_value is None:
             raise InternalError("driver bug: organization_id was never settled during __init__")
@@ -1927,7 +1925,7 @@ class Connection:
         """Infer organization_id via /org/v2/organizations when the caller omitted it.
 
         The one resolver for every credential path: a global or cloud API key and the `auth="oauth"`
-        control-plane token all list every organization the credential can reach. Neither is
+        control-plane token all list every organization the credential can reach. None is
         bound to a single organization -- a global key can see several, and an OAuth user may
         belong to many -- so the driver never guesses: exactly one is used, anything else is an
         error the caller must resolve by passing organization_id (#311).

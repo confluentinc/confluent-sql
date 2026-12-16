@@ -110,11 +110,12 @@ class TestTableflowLifecycle:
         conn = tableflow_connection
         table = tableflow_table_name
 
-        # Create the Flink table (and its backing Kafka topic) Tableflow will materialize.
-        conn.execute_snapshot_ddl(f"CREATE TABLE `{table}` (id INT, description STRING)")
-
         tableflow = conn.get_tableflow_api()
         try:
+            # Create the Flink table (and its backing Kafka topic) Tableflow will materialize.
+            # Inside the try: the CREATE can succeed server-side and still raise here (its
+            # completion wait failing), and the table must not outlive the test.
+            conn.execute_snapshot_ddl(f"CREATE TABLE `{table}` (id INT, description STRING)")
             topic = tableflow.enable(
                 table,
                 table_formats=TableFormat.ICEBERG,
