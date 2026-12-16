@@ -22,7 +22,7 @@ from confluent_sql.credentials import ControlPlaneSurface
 from confluent_sql.rtce import build_create_payload, build_update_payload
 from tests.conftest import failing_request, install_controlplane_httpx, ok_response
 
-TOPICS_PATH = "/rtce/v1/rtce-topics"
+RESOURCE_PATH = "/rtce/v1/rtce-topics"
 DESCRIPTION = "orders, for the lookup service"
 
 
@@ -148,7 +148,7 @@ class TestEnable:
         api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         topic = api.enable("orders", description=DESCRIPTION, wait_for_active=False)
         args, kwargs = api._request.call_args
-        assert args[0] == TOPICS_PATH
+        assert args[0] == RESOURCE_PATH
         assert kwargs["method"] == "POST"
         assert kwargs["json"]["spec"]["cloud"] == "AWS"  # upper-cased for the wire
         assert kwargs["json"]["spec"]["region"] == "us-east-2"
@@ -199,7 +199,7 @@ class TestEnable:
         api = _api()
         api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         _no_sleep(mocker)
-        api._get_topic = Mock(  # type: ignore[method-assign]
+        api._get_enablement = Mock(  # type: ignore[method-assign]
             return_value=RtceTopic.from_response(_topic_body(phase="ACTIVE"))
         )
         assert api.enable("orders", description=DESCRIPTION).phase is RtcePhase.ACTIVE
@@ -208,21 +208,21 @@ class TestEnable:
         api = _api()
         api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         _no_sleep(mocker, 2)
-        api._get_topic = Mock(  # type: ignore[method-assign]
+        api._get_enablement = Mock(  # type: ignore[method-assign]
             side_effect=[
                 RtceTopic.from_response(_topic_body(phase="DEGRADED")),
                 RtceTopic.from_response(_topic_body(phase="ACTIVE")),
             ]
         )
         assert api.enable("orders", description=DESCRIPTION).phase is RtcePhase.ACTIVE
-        assert api._get_topic.call_count == 2
+        assert api._get_enablement.call_count == 2
 
     def test_failed_raises_with_error_and_resolution(self, mocker) -> None:
         api = _api()
         api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         _no_sleep(mocker)
         failed = _topic_body(phase="FAILED", error_message="topic gone", resolution="recreate it")
-        api._get_topic = Mock(return_value=RtceTopic.from_response(failed))  # type: ignore[method-assign]
+        api._get_enablement = Mock(return_value=RtceTopic.from_response(failed))  # type: ignore[method-assign]
         with pytest.raises(OperationalError, match="topic gone.*recreate it"):
             api.enable("orders", description=DESCRIPTION)
 
@@ -233,7 +233,7 @@ class TestGet:
         api._request = Mock(return_value=ok_response(_topic_body(phase="ACTIVE")))
         topic = api.get("orders")
         args, kwargs = api._request.call_args
-        assert args[0] == f"{TOPICS_PATH}/orders"
+        assert args[0] == f"{RESOURCE_PATH}/orders"
         assert kwargs["params"] == {"environment": "env-1", "spec.kafka_cluster": "lkc-1"}
         assert topic.phase is RtcePhase.ACTIVE
 
@@ -251,7 +251,7 @@ class TestUpdate:
         api._request = Mock(return_value=ok_response(_topic_body(phase="ACTIVE")))
         api.update("orders", description="new", wait_for_active=False)
         args, kwargs = api._request.call_args
-        assert args[0] == f"{TOPICS_PATH}/orders"
+        assert args[0] == f"{RESOURCE_PATH}/orders"
         assert kwargs["method"] == "PATCH"
         assert kwargs["json"]["spec"]["description"] == "new"
 
@@ -274,7 +274,7 @@ class TestDisable:
         api = _api()
         api._request = Mock(return_value=ok_response(status_code=204))
         _no_sleep(mocker, 2)
-        api._get_topic = Mock(  # type: ignore[method-assign]
+        api._get_enablement = Mock(  # type: ignore[method-assign]
             side_effect=[
                 RtceTopic.from_response(_topic_body(phase="DELETING")),
                 RtceTopicNotFoundError("gone", table_name="orders"),
@@ -282,17 +282,17 @@ class TestDisable:
         )
         api.disable("orders")
         args, kwargs = api._request.call_args
-        assert args[0] == f"{TOPICS_PATH}/orders"
+        assert args[0] == f"{RESOURCE_PATH}/orders"
         assert kwargs["method"] == "DELETE"
         assert kwargs["params"] == {"environment": "env-1", "spec.kafka_cluster": "lkc-1"}
-        assert api._get_topic.call_count == 2
+        assert api._get_enablement.call_count == 2
 
     def test_no_wait_returns_after_the_delete(self) -> None:
         api = _api()
         api._request = Mock(return_value=ok_response(status_code=204))
-        api._get_topic = Mock()  # type: ignore[method-assign]
+        api._get_enablement = Mock()  # type: ignore[method-assign]
         api.disable("orders", wait_for_removal=False)
-        api._get_topic.assert_not_called()
+        api._get_enablement.assert_not_called()
 
     def test_404_raises_not_found(self) -> None:
         api = _api()

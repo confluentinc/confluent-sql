@@ -324,10 +324,10 @@ class ClusterMismatchError(OperationalError):
         return [parameter for parameter, _, _ in self.mismatches]
 
 
-class TableTopicError(OperationalError):
+class TableEnablementError(OperationalError):
     """
-    Base for errors about the control-plane resource attached to one table's Kafka topic
-    (Tableflow, lightning tables).
+    Base for errors about a control-plane feature enabled on one table's Kafka topic (Tableflow,
+    lightning tables): it is not enabled, or already is.
 
     Attributes:
         table_name: The Flink table / Kafka topic name the error is about.
@@ -338,7 +338,7 @@ class TableTopicError(OperationalError):
         self.table_name = table_name
 
 
-class TableflowTopicNotFoundError(TableTopicError):
+class TableflowTopicNotFoundError(TableEnablementError):
     """
     Exception raised when a Tableflow topic does not exist for a table's Kafka topic.
 
@@ -351,7 +351,7 @@ class TableflowTopicNotFoundError(TableTopicError):
     """
 
 
-class TableflowTopicAlreadyExistsError(TableTopicError):
+class TableflowTopicAlreadyExistsError(TableEnablementError):
     """
     Exception raised when enabling Tableflow on a topic that already has it enabled.
 
@@ -362,7 +362,7 @@ class TableflowTopicAlreadyExistsError(TableTopicError):
     """
 
 
-class RtceTopicNotFoundError(TableTopicError):
+class RtceTopicNotFoundError(TableEnablementError):
     """
     Exception raised when a lightning table (RTCE topic) does not exist for a table's Kafka topic.
 
@@ -375,7 +375,7 @@ class RtceTopicNotFoundError(TableTopicError):
     """
 
 
-class RtceTopicAlreadyExistsError(TableTopicError):
+class RtceTopicAlreadyExistsError(TableEnablementError):
     """
     Exception raised when enabling lightning tables on a topic that already has them enabled.
 

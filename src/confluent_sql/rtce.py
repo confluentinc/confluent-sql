@@ -27,7 +27,7 @@ from .exceptions import (
     RtceTopicNotFoundError,
 )
 from .service_client import Requester
-from .topic_lifecycle import TopicLifecycleApi
+from .table_enablement import TableEnablementApi
 from .transport import resolve_cloud_scope
 from .types import StrAnyDict
 from .utils import ExtensibleEnum
@@ -204,11 +204,11 @@ def _validate_description(description: str) -> None:
         )
 
 
-class RtceApi(TopicLifecycleApi[RtceTopic]):
+class RtceApi(TableEnablementApi[RtceTopic]):
     """Lifecycle choreography for lightning tables against the RTCE Topic API.
 
     Obtained from `Connection.get_rtce_api()`. Covers enable / get / update / disable, with the
-    HTTP + polling work shared with Tableflow (`TopicLifecycleApi`). Blocks by default per the
+    HTTP + polling work shared with Tableflow (`TableEnablementApi`). Blocks by default per the
     repo's `wait_for_<settled-state>` convention.
 
     `request` sends to the RTCE routes, authenticated for RTCE. The cloud and region are resolved
@@ -217,7 +217,7 @@ class RtceApi(TopicLifecycleApi[RtceTopic]):
     polling for ACTIVE.
     """
 
-    TOPICS_PATH = "/rtce/v1/rtce-topics"
+    RESOURCE_PATH = "/rtce/v1/rtce-topics"
     LABEL = "Lightning table"
     READY_PHASE = RtcePhase.ACTIVE
     FAILED_PHASE = RtcePhase.FAILED
@@ -243,7 +243,7 @@ class RtceApi(TopicLifecycleApi[RtceTopic]):
         self._cloud_region = cloud_region
         self._endpoint = endpoint
 
-    def _parse_topic(self, data: StrAnyDict) -> RtceTopic:
+    def _parse_enablement(self, data: StrAnyDict) -> RtceTopic:
         return RtceTopic.from_response(data)
 
     @staticmethod
@@ -295,7 +295,7 @@ class RtceApi(TopicLifecycleApi[RtceTopic]):
             environment_id=self._environment_id,
             kafka_cluster_id=self._resolve_kafka_cluster_id(),
         )
-        return self._create_topic(table_name, payload, wait=wait_for_active, timeout=timeout)
+        return self._post_enablement(table_name, payload, wait=wait_for_active, timeout=timeout)
 
     def get(self, table_name: str) -> RtceTopic:
         """Read the current lightning table state for a table's topic.
@@ -308,7 +308,7 @@ class RtceApi(TopicLifecycleApi[RtceTopic]):
             RtceTopicNotFoundError: If not enabled for the topic (HTTP 404).
             OperationalError: On other API errors.
         """
-        return self._get_topic(table_name, BACKGROUND)
+        return self._get_enablement(table_name, BACKGROUND)
 
     def update(
         self,
@@ -335,7 +335,7 @@ class RtceApi(TopicLifecycleApi[RtceTopic]):
             environment_id=self._environment_id,
             kafka_cluster_id=self._resolve_kafka_cluster_id(),
         )
-        return self._update_topic(table_name, payload, wait=wait_for_active, timeout=timeout)
+        return self._patch_enablement(table_name, payload, wait=wait_for_active, timeout=timeout)
 
     def disable(
         self,
@@ -361,4 +361,4 @@ class RtceApi(TopicLifecycleApi[RtceTopic]):
             RtceTopicNotFoundError: If not enabled for the topic (HTTP 404).
             OperationalError: On other API errors, or on wait timeout.
         """
-        self._delete_topic(table_name, wait_for_removal=wait_for_removal, timeout=timeout)
+        self._delete_enablement(table_name, wait_for_removal=wait_for_removal, timeout=timeout)

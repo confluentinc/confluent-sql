@@ -1,15 +1,17 @@
 """
-Shared lifecycle choreography for control-plane resources that attach to a Flink table's Kafka
-topic: Tableflow topics (`tableflow.py`) and lightning table / RTCE topics (`rtce.py`).
+Shared lifecycle choreography for control-plane features that are enabled on a Flink table (that
+is, on the Kafka topic backing it): Tableflow (`tableflow.py`) and lightning tables / RTCE
+(`rtce.py`). The server models each as a "topic" resource of its own; here that resource is the
+table's *enablement* of the feature, and nothing in this module creates or deletes a Kafka topic.
 
 Both are asynchronous create / read / patch / delete resources addressed the same way (a table
 name in the path, `environment` + `spec.kafka_cluster` as the routing query), settling in the same
 shape (a ready phase to wait for, FAILED to raise on, a 404 that confirms removal). A subclass
 supplies what differs -- the path, a label for messages, the ready and failed phases, the not-found
 and already-exists exceptions, how to parse a response -- plus its own public `enable` / `update` /
-`disable` signatures, which assemble a payload and hand it to the `_create_topic` /
-`_update_topic` / `_delete_topic` steps here. Waiting is `poll_until` throughout, forwarding the
-wait's `Context` to each request.
+`disable` signatures, which assemble a payload and hand it to the `_post_enablement` /
+`_patch_enablement` / `_delete_enablement` steps here. Waiting is `poll_until` throughout,
+forwarding the wait's `Context` to each request.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from enum import StrEnum
 from typing import ClassVar, Generic, Protocol, TypeVar
 
 from .context import Context
-from .exceptions import OperationalError, TableTopicError
+from .exceptions import OperationalError, TableEnablementError
 from .polling import poll_until
 from .service_client import Requester, StatusExceptions
 from .types import StrAnyDict
@@ -29,23 +31,23 @@ from .types import StrAnyDict
 logger = logging.getLogger(__name__)
 
 KAFKA_CLUSTER_PARAM = "spec.kafka_cluster"
-"""The query parameter naming the cluster, on the per-topic GET/DELETE routes."""
+"""The query parameter naming the cluster, on the per-table GET/DELETE routes."""
 
 
-class _Topic(Protocol):
+class _Enablement(Protocol):
     @property
     def phase(self) -> StrEnum: ...
 
 
-TopicT = TypeVar("TopicT", bound=_Topic)
+EnablementT = TypeVar("EnablementT", bound=_Enablement)
 
 
-class TopicLifecycleApi(ABC, Generic[TopicT]):
+class TableEnablementApi(ABC, Generic[EnablementT]):
     """Base for `TableflowApi` and `RtceApi`. `request` sends to the resource's routes,
     authenticated for them; `resolve_kafka_cluster_id` returns the `lkc-…` id of the Kafka cluster
     backing the connection's database, called per use."""
 
-    TOPICS_PATH: ClassVar[str]
+    RESOURCE_PATH: ClassVar[str]
     """Control-plane base path of the resource."""
     LABEL: ClassVar[str]
     """Names the resource in messages: "<LABEL> is not enabled for table 'x'"."""
@@ -53,8 +55,8 @@ class TopicLifecycleApi(ABC, Generic[TopicT]):
     """The phase a wait settles on."""
     FAILED_PHASE: ClassVar[StrEnum]
     """The phase a wait raises on."""
-    NOT_FOUND_ERROR: ClassVar[type[TableTopicError]]
-    ALREADY_EXISTS_ERROR: ClassVar[type[TableTopicError]]
+    NOT_FOUND_ERROR: ClassVar[type[TableEnablementError]]
+    ALREADY_EXISTS_ERROR: ClassVar[type[TableEnablementError]]
 
     def __init__(
         self,
@@ -69,22 +71,23 @@ class TopicLifecycleApi(ABC, Generic[TopicT]):
 
     # --- What a subclass supplies
     @abstractmethod
-    def _parse_topic(self, data: StrAnyDict) -> TopicT:
-        """Parse a response body into the resource's topic type."""
+    def _parse_enablement(self, data: StrAnyDict) -> EnablementT:
+        """Parse a response body into the feature's resource type (`TableflowTopic`,
+        `RtceTopic`)."""
 
     @staticmethod
     @abstractmethod
-    def _name_of(topic: TopicT) -> str:
-        """The table / topic name of a parsed topic."""
+    def _name_of(enablement: EnablementT) -> str:
+        """The table name of a parsed enablement."""
 
     @staticmethod
     @abstractmethod
-    def _failure_detail(topic: TopicT) -> str:
-        """The server's explanation for a topic in the FAILED phase, for the error message."""
+    def _failure_detail(enablement: EnablementT) -> str:
+        """The server's explanation for an enablement in the FAILED phase, for the error message."""
 
     # --- Steps
-    def _topic_params(self) -> dict[str, str]:
-        """The environment + cluster query params the per-topic GET/DELETE routes require."""
+    def _enablement_params(self) -> dict[str, str]:
+        """The environment + cluster query params the per-table GET/DELETE routes require."""
         return {
             "environment": self._environment_id,
             KAFKA_CLUSTER_PARAM: self._resolve_kafka_cluster_id(),
@@ -92,32 +95,32 @@ class TopicLifecycleApi(ABC, Generic[TopicT]):
 
     def _not_found(self, table_name: str) -> StatusExceptions:
         """The 404 -> `NOT_FOUND_ERROR` mapping shared by the calls that address an existing
-        topic."""
+        enablement."""
         return {
             404: lambda _response: self.NOT_FOUND_ERROR(
                 f"{self.LABEL} is not enabled for table '{table_name}'", table_name=table_name
             )
         }
 
-    def _get_topic(self, table_name: str, ctx: Context) -> TopicT:
-        """`GET {TOPICS_PATH}/{table_name}`, bounded by `ctx`: the `Context` of the wait it is
+    def _get_enablement(self, table_name: str, ctx: Context) -> EnablementT:
+        """`GET {RESOURCE_PATH}/{table_name}`, bounded by `ctx`: the `Context` of the wait it is
         part of, or `BACKGROUND`."""
         response = self._request(
-            f"{self.TOPICS_PATH}/{table_name}",
-            params=self._topic_params(),
+            f"{self.RESOURCE_PATH}/{table_name}",
+            params=self._enablement_params(),
             status_exceptions=self._not_found(table_name),
             error_prefix=f"Error reading {self.LABEL}",
             ctx=ctx,
         )
-        return self._parse_topic(response.json())
+        return self._parse_enablement(response.json())
 
-    def _create_topic(
+    def _post_enablement(
         self, table_name: str, payload: StrAnyDict, *, wait: bool, timeout: float
-    ) -> TopicT:
-        """`POST {TOPICS_PATH}`; 409 raises `ALREADY_EXISTS_ERROR`."""
+    ) -> EnablementT:
+        """`POST {RESOURCE_PATH}`; 409 raises `ALREADY_EXISTS_ERROR`."""
         logger.info(f"Enabling {self.LABEL} for table '{table_name}'")
         response = self._request(
-            self.TOPICS_PATH,
+            self.RESOURCE_PATH,
             method="POST",
             json=payload,
             status_exceptions={
@@ -128,30 +131,32 @@ class TopicLifecycleApi(ABC, Generic[TopicT]):
             },
             error_prefix=f"Error enabling {self.LABEL}",
         )
-        return self._settle(self._parse_topic(response.json()), wait, timeout)
+        return self._settle(self._parse_enablement(response.json()), wait, timeout)
 
-    def _update_topic(
+    def _patch_enablement(
         self, table_name: str, payload: StrAnyDict, *, wait: bool, timeout: float
-    ) -> TopicT:
-        """`PATCH {TOPICS_PATH}/{table_name}`; 404 raises `NOT_FOUND_ERROR`."""
+    ) -> EnablementT:
+        """`PATCH {RESOURCE_PATH}/{table_name}`; 404 raises `NOT_FOUND_ERROR`."""
         logger.info(f"Updating {self.LABEL} for table '{table_name}'")
         response = self._request(
-            f"{self.TOPICS_PATH}/{table_name}",
+            f"{self.RESOURCE_PATH}/{table_name}",
             method="PATCH",
             json=payload,
             status_exceptions=self._not_found(table_name),
             error_prefix=f"Error updating {self.LABEL}",
         )
-        return self._settle(self._parse_topic(response.json()), wait, timeout)
+        return self._settle(self._parse_enablement(response.json()), wait, timeout)
 
-    def _delete_topic(self, table_name: str, *, wait_for_removal: bool, timeout: float) -> None:
-        """`DELETE {TOPICS_PATH}/{table_name}`; 404 raises `NOT_FOUND_ERROR`. Deletion is
+    def _delete_enablement(
+        self, table_name: str, *, wait_for_removal: bool, timeout: float
+    ) -> None:
+        """`DELETE {RESOURCE_PATH}/{table_name}`; 404 raises `NOT_FOUND_ERROR`. Deletion is
         asynchronous: with `wait_for_removal`, poll `get` until it 404s."""
         logger.info(f"Disabling {self.LABEL} for table '{table_name}'")
         self._request(
-            f"{self.TOPICS_PATH}/{table_name}",
+            f"{self.RESOURCE_PATH}/{table_name}",
             method="DELETE",
-            params=self._topic_params(),
+            params=self._enablement_params(),
             status_exceptions=self._not_found(table_name),
             error_prefix=f"Error disabling {self.LABEL}",
         )
@@ -159,54 +164,54 @@ class TopicLifecycleApi(ABC, Generic[TopicT]):
             self._wait_for_removal(table_name, timeout)
 
     # --- Waiting
-    def _settle(self, topic: TopicT, wait: bool, timeout: float) -> TopicT:
-        return self._wait_for_ready(topic, timeout) if wait else topic
+    def _settle(self, enablement: EnablementT, wait: bool, timeout: float) -> EnablementT:
+        return self._wait_for_ready(enablement, timeout) if wait else enablement
 
-    def _wait_for_ready(self, topic: TopicT, timeout: float) -> TopicT:
-        """Poll until the topic reaches `READY_PHASE`, refreshing via `_get_topic`.
+    def _wait_for_ready(self, enablement: EnablementT, timeout: float) -> EnablementT:
+        """Poll until the enablement reaches `READY_PHASE`, refreshing via `_get_enablement`.
 
         Raises:
-            OperationalError: If the topic reaches `FAILED_PHASE` (with the server's explanation),
-                or if `READY_PHASE` is not reached within timeout.
+            OperationalError: If the enablement reaches `FAILED_PHASE` (with the server's
+                explanation), or if `READY_PHASE` is not reached within timeout.
         """
 
-        def raise_if_failed(candidate: TopicT) -> None:
+        def raise_if_failed(candidate: EnablementT) -> None:
             if candidate.phase is self.FAILED_PHASE:
                 raise OperationalError(
                     f"{self.LABEL} for '{self._name_of(candidate)}' transitioned to "
                     f"{self.FAILED_PHASE}: {self._failure_detail(candidate)}".strip()
                 )
 
-        raise_if_failed(topic)
-        if topic.phase is self.READY_PHASE:
-            return topic
+        raise_if_failed(enablement)
+        if enablement.phase is self.READY_PHASE:
+            return enablement
 
-        def poll(ctx: Context) -> TopicT | None:
-            nonlocal topic
-            topic = self._get_topic(self._name_of(topic), ctx)
-            raise_if_failed(topic)
-            return topic if topic.phase is self.READY_PHASE else None
+        def poll(ctx: Context) -> EnablementT | None:
+            nonlocal enablement
+            enablement = self._get_enablement(self._name_of(enablement), ctx)
+            raise_if_failed(enablement)
+            return enablement if enablement.phase is self.READY_PHASE else None
 
         return poll_until(
             poll,
             timeout=timeout,
             immediate=False,
             on_timeout=lambda: OperationalError(
-                f"{self.LABEL} for '{self._name_of(topic)}' did not reach {self.READY_PHASE} "
+                f"{self.LABEL} for '{self._name_of(enablement)}' did not reach {self.READY_PHASE} "
                 f"within {timeout} seconds"
             ),
         )
 
     def _wait_for_removal(self, table_name: str, timeout: float) -> None:
-        """Poll `_get_topic` until it 404s, confirming the topic is gone.
+        """Poll `_get_enablement` until it 404s, confirming the enablement is gone.
 
         Raises:
-            OperationalError: If the topic is not removed within timeout.
+            OperationalError: If the enablement is not removed within timeout.
         """
 
         def is_removed(ctx: Context) -> bool | None:
             try:
-                self._get_topic(table_name, ctx)
+                self._get_enablement(table_name, ctx)
             except self.NOT_FOUND_ERROR:
                 return True
             return None
