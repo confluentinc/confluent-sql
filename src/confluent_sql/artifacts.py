@@ -378,11 +378,16 @@ _FLINK_ENDPOINT_CLOUD_RE = re.compile(
 
 
 def resolve_artifact_scope(
-    cloud_provider: str | None, cloud_region: str | None, endpoint: str | None
+    cloud_provider: str | None,
+    cloud_region: str | None,
+    endpoint: str | None,
+    *,
+    subject: str = "Artifacts",
 ) -> ArtifactScope:
     """The `ArtifactScope` for a connection: its `cloud_provider`/`cloud_region` arguments (honored
     even alongside an explicit `endpoint`, e.g. for private-link endpoints), else parsed from a
-    standard `https://flink.<region>.<cloud>.confluent.cloud` endpoint.
+    standard `https://flink.<region>.<cloud>.confluent.cloud` endpoint. `subject` names the caller
+    in the error (lightning tables are scoped the same way).
 
     Raises:
         ProgrammingError: If neither source yields both a cloud and a region.
@@ -394,7 +399,7 @@ def resolve_artifact_scope(
             region, cloud = (label.lower() for label in match.groups())
     if not (cloud and region):
         raise ProgrammingError(
-            "Artifacts are scoped to a cloud and region, which can't be determined from this "
+            f"{subject} are scoped to a cloud and region, which can't be determined from this "
             "connection's endpoint. Pass cloud_provider and cloud_region to connect() (they're "
             "honored alongside endpoint, e.g. for private-link endpoints), or use a standard "
             "https://flink.<region>.<cloud>.confluent.cloud endpoint."

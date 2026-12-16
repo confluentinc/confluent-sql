@@ -43,6 +43,7 @@ from .oauth.config import CCloudOAuthConfig
 from .oauth.holder import ProviderFactory, acquire
 from .oauth.provider import CCloudOAuth, OAuthMetrics, OAuthProvider
 from .result_readers import ChangeloggedRow, StatementResultTuple
+from .rtce import RtceApi
 from .service_client import (
     StatusExceptions,
 )
@@ -118,8 +119,9 @@ def connect(  # noqa: PLR0913
             covers Connect. Must be supplied together with connect_api_secret.
         connect_api_secret: Secret paired with connect_api_key.
         cloud_api_key: A "Cloud resource management" API key for the Artifact routes (create/get/
-            list/delete Flink artifacts). Only consulted when no global key is supplied; a
-            global key already covers artifacts. Must be supplied together with cloud_api_secret.
+            list/delete Flink artifacts), the RTCE (lightning table) routes, and the organization
+            and Kafka cluster (CMK) lookups. Only consulted when no global key is supplied; a
+            global key already covers them. Must be supplied together with cloud_api_secret.
             Not accepted by Flink SQL routes, so it is not a substitute for a global or Flink key.
         cloud_api_secret: Secret paired with cloud_api_key.
         external_access_token: A BYOIDC bearer token minted by the caller's own OAuth/OIDC
@@ -171,26 +173,27 @@ def connect(  # noqa: PLR0913
             spends the login timeout finding that out. Only valid with `auth="oauth"`.
         environment_id: Environment ID
         organization_id: Organization ID. Optional under `auth="oauth"` or with a
-            global_api_key/global_api_secret pair, in which case the organizations the credential
+            global or cloud API key pair, in which case the organizations the credential
             can reach are listed (`GET /org/v2/organizations`) inside `connect()`: exactly one is
             used, none raises `OperationalError`, and more than one raises
             `AmbiguousOrganizationError` naming the candidates -- pass `organization_id` to
             choose. Under `auth="oauth"` the listing is part of the login, so it happens only for
             the connection that makes the process's login (a failed one is abandoned, so retrying
             with `organization_id` logs in afresh); later connections inherit the established
-            login's organization. With a global key every `connect()` lists. Required with a
-            Flink-only API key, which has no reach to determine it; omitting it there raises
-            `InterfaceError`. Under `auth="oauth"`, supplying it also scopes the login to that
-            organization for a multi-org user; an organization the logged-in user can't access is
-            rejected at login with an `OperationalError` naming it, and a process holds a single
-            organization identity.
+            login's organization. With an API key every `connect()` lists. Required with a
+            Flink-only (or other dedicated-only) API key, which has no reach to determine it;
+            omitting it there raises `InterfaceError`. Under `auth="oauth"`, supplying it also
+            scopes the login to that organization for a multi-org user; an organization the
+            logged-in user can't access is rejected at login with an `OperationalError` naming it,
+            and a process holds a single organization identity.
         compute_pool_id: Optional compute pool ID for SQL execution. If omitted, statements
             created on this connection name no pool, so Confluent Cloud Flink runs them in
             the environment+region default compute pool (provisioning if necessary). Individual
             statement submission methods may still override or specify a compute pool id on a
             per-statement basis.
         cloud_provider: Cloud provider (e.g., "aws", "gcp", "azure"). Required if endpoint is not
-            provided, unless it can be inferred: with a global API key or `auth="oauth"`, and
+            provided, unless it can be inferred: with a global or cloud API key or
+            `auth="oauth"`, and
             `database`, cloud_provider and cloud_region are read from that Kafka cluster via CMK
             during connect() (public endpoint only). Give neither, or only one (the other is
             filled in, and the one you gave is checked against the cluster:
@@ -202,12 +205,13 @@ def connect(  # noqa: PLR0913
         database_kafka_cluster_id: The `lkc-…` id of the Kafka cluster backing `database`
             (optional, and rarely needed). Ordinarily the id is resolved from `database` via CMK
             (during connect() when cloud/region are being inferred, else lazily on first use by
-            Tableflow or connector methods), which requires a global key or an interactive OAuth
-            connection. Pass it only to disambiguate when several clusters share the `database`
-            name (`AmbiguousClusterError`), or to skip the lookup, e.g. to use Tableflow or
-            connectors with only their dedicated key pair. When supplied, cloud_provider and
-            cloud_region inference fetches that cluster by id and needs no `database` name; a
-            `database` that is also given must match the cluster (`ClusterMismatchError`).
+            Tableflow or connector methods), which requires a global key, a cloud key or an
+            interactive OAuth connection. Pass it only to disambiguate when several clusters share
+            the `database` name (`AmbiguousClusterError`), or to skip the lookup, e.g. to use
+            Tableflow or connectors with only their dedicated key pair. When supplied,
+            cloud_provider and cloud_region inference fetches that cluster by id and needs no
+            `database` name; a `database` that is also given must match the cluster
+            (`ClusterMismatchError`).
         local_time_zone: Seeds the read/write `Connection.local_time_zone` property (optional).
             When set, every statement submitted on this connection carries `sql.local-time-zone`
             unless the call's own `properties=`/`StatementProperties` already sets it, which takes
@@ -401,6 +405,8 @@ class Connection:
     # --- Lazily composed service APIs
     _artifacts_api: ArtifactsApi | None
     """Lazily composed on first `get_artifacts_api()` call; None until then."""
+    _rtce_api: RtceApi | None
+    """Lazily composed on first `get_rtce_api()` call; None until then."""
     _tableflow_api: TableflowApi | None
     """Lazily composed on first `get_tableflow_api()` call; None until then."""
 
@@ -440,7 +446,7 @@ class Connection:
             environment_id: Environment ID
             cloud_provider: Cloud provider (required if endpoint is not provided, unless both it
                 and cloud_region are omitted and inferable from `database` via CMK under a global
-                API key or `auth="oauth"`; see `connect()`)
+                or cloud API key or `auth="oauth"`; see `connect()`)
             cloud_region: Cloud region (e.g., "us-east-2", "us-west-2"). Required if endpoint is
                 not provided, under the same inference exception as cloud_provider.
             endpoint: The base URL for Confluent Cloud API (optional). If not provided, the
@@ -456,7 +462,7 @@ class Connection:
                 `cloud_region`: artifact calls are scoped by them, and they cannot be derived
                 from a custom endpoint. They do not alter the endpoint used for Flink requests.
             organization_id: Organization ID. Optional under `auth="oauth"` or with a
-                global_api_key/global_api_secret pair, in which case the organizations the
+                global or cloud API key pair, in which case the organizations the
                 credential can reach are listed (`GET /org/v2/organizations`): exactly one is
                 used, none raises `OperationalError`, and more than one raises
                 `AmbiguousOrganizationError` naming the candidates -- pass `organization_id` to
@@ -508,8 +514,9 @@ class Connection:
         # Validated here (the single source of truth since #213). Without this gate an empty
         # organization_id with no way to discover it would be silently accepted and only surface
         # later as a malformed request path / confusing 404 (organization_id is interpolated into
-        # the Flink base URL). A global key or an oauth login can discover it; nothing else can.
-        if not organization_id and not auth.has_global_reach:
+        # the Flink base URL). A global key, a cloud key or an oauth login can discover it; nothing
+        # else can.
+        if not organization_id and not auth.reaches(ControlPlaneSurface.ORGANIZATION):
             raise InterfaceError("Organization ID is required")
         # Fold a falsy pool ("" or None) into None so the attribute honestly reports the
         # absence of a default pool rather than carrying an unusable empty string.
@@ -551,7 +558,9 @@ class Connection:
             endpoint=endpoint,
             cloud_provider=cloud_provider,
             cloud_region=cloud_region,
-            can_infer=bool((database or database_kafka_cluster_id) and auth.has_global_reach),
+            can_infer=bool(
+                (database or database_kafka_cluster_id) and auth.reaches(ControlPlaneSurface.CMK)
+            ),
         )
         infer_cloud = flink_endpoint is None
         if flink_endpoint is not None:
@@ -563,6 +572,7 @@ class Connection:
             self._credentials.configure_api_key_mode(auth)
         self._connector_api = None
         self._tableflow_api = None
+        self._rtce_api = None
         self._statements_api = None
         self._artifacts_api = None
         # Kept even alongside an explicit endpoint: the endpoint still decides where requests go,
@@ -579,10 +589,11 @@ class Connection:
 
         try:
             if self._organization_id_value is None:
-                # Only a global key can get here (auth="oauth" settled it in _init_oauth(), and
-                # every other mode requires it up front). Resolved eagerly, as under oauth (#311),
-                # so either mode reports an unusable (e.g. ambiguous) organization from connect()
-                # itself rather than the first time something happens to need it.
+                # Only a global or cloud key can get here (auth="oauth" settled it in
+                # _init_oauth(), and every other mode requires it up front). Resolved eagerly, as
+                # under oauth (#311), so either mode reports an unusable (e.g. ambiguous)
+                # organization from connect() itself rather than the first time something
+                # happens to need it.
                 self._organization_id_value = self._resolve_organization_id()
             if infer_cloud:
                 # Eager for the same reason (#310): no cluster / several clusters / no access
@@ -1269,7 +1280,8 @@ class Connection:
         The connection's Confluent Cloud organization id.
 
         Always settled by the end of __init__: as supplied to connect()/Connection() if given;
-        otherwise, under a global API key (the only API-key mode that may omit it, #213), inferred
+        otherwise, under a global or cloud API key (the only API-key modes that may omit it, #213),
+        inferred
         right there via GET /org/v2/organizations (see _resolve_organization_id(), which raises
         AmbiguousOrganizationError when the credential can reach more than one organization); and
         under `auth="oauth"`, the organization of the process's login, which was checked by that
@@ -1668,6 +1680,23 @@ class Connection:
             )
         return self._tableflow_api
 
+    def get_rtce_api(self) -> RtceApi:
+        """Return the RtceApi (lightning tables) for this connection's environment, cloud/region
+        and Kafka cluster, composing it on first use. Raises `InterfaceError` if the connection is
+        closed."""
+        if self._closed:
+            raise InterfaceError("Connection is closed")
+        if self._rtce_api is None:
+            self._rtce_api = RtceApi(
+                partial(self._controlplane_request, ControlPlaneSurface.RTCE),
+                environment_id=self.environment_id,
+                resolve_kafka_cluster_id=self._resolve_kafka_cluster_id,
+                cloud_provider=self._cloud_provider,
+                cloud_region=self._cloud_region,
+                endpoint=self._transport.flink_endpoint,
+            )
+        return self._rtce_api
+
     def _resolve_kafka_cluster_id(self) -> str:
         """Resolve the `lkc-…` id of the connection's database (Kafka cluster), cached for reuse.
 
@@ -1895,8 +1924,8 @@ class Connection:
     def _resolve_organization_id(self) -> str:
         """Infer organization_id via /org/v2/organizations when the caller omitted it.
 
-        The one resolver for every credential path: a global API key and the `auth="oauth"`
-        control-plane token both list every organization the credential can reach. Neither is
+        The one resolver for every credential path: a global or cloud API key and the `auth="oauth"`
+        control-plane token all list every organization the credential can reach. Neither is
         bound to a single organization -- a global key can see several, and an OAuth user may
         belong to many -- so the driver never guesses: exactly one is used, anything else is an
         error the caller must resolve by passing organization_id (#311).

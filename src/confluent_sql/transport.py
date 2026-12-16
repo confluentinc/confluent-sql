@@ -37,7 +37,7 @@ def flink_endpoint_for(cloud_provider: str, cloud_region: str) -> str:
 
 
 CLOUD_INFERENCE_HINT = (
-    "; alternatively pass database with a global API key or auth='oauth' and the missing "
+    "; alternatively pass database with a global or cloud API key or auth='oauth' and the missing "
     "cloud settings will be inferred from the database's Kafka cluster"
 )
 """Appended to the error for a missing cloud provider or region."""
