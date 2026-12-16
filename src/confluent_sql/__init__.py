@@ -51,6 +51,8 @@ from .exceptions import (
     ReauthenticationReason,
     ReauthenticationRequired,
     RequestTimeoutError,
+    RtceTopicAlreadyExistsError,
+    RtceTopicNotFoundError,
     StatementDeletedError,
     StatementNotFoundError,
     StatementStoppedError,
@@ -62,6 +64,7 @@ from .exceptions import (
 from .execution_mode import ExecutionMode
 from .oauth import discard_login as oauth_discard_login
 from .result_readers import ChangeloggedRow, StatementResultTuple
+from .rtce import RtceApi, RtcePhase, RtceTopic, RtceTopicSpec, RtceTopicStatus
 from .statement import HIDDEN_LABEL, Op, StatementWarning, WarningSeverity
 from .statement_properties import (
     Property,
@@ -134,6 +137,8 @@ __all__ = [
     "NotSupportedError",
     "TypeMismatchError",
     "TableflowTopicNotFoundError",
+    "RtceTopicNotFoundError",
+    "RtceTopicAlreadyExistsError",
     "TableflowTopicAlreadyExistsError",
     "ArtifactNotFoundError",
     "ArtifactAlreadyExistsError",
@@ -160,6 +165,11 @@ __all__ = [
     "TableFormat",
     "TableflowPhase",
     "TableflowApi",
+    "RtceApi",
+    "RtcePhase",
+    "RtceTopic",
+    "RtceTopicSpec",
+    "RtceTopicStatus",
     "TableflowTopic",
     "TableflowTopicConfig",
     "TableflowTopicSpec",

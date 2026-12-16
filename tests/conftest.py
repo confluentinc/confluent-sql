@@ -3,12 +3,14 @@
 import os
 from collections.abc import Callable, Generator
 from pathlib import Path
-from typing import TypeAlias
+from typing import Any, TypeAlias
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from confluent_sql import DEFAULT_TIMEOUTS, Connection, Timeouts, connect
+from confluent_sql.service_client import apply_status_policy
 
 _PATH_MARKERS = ("unit", "integration")
 
@@ -96,6 +98,43 @@ def install_dataplane_httpx(conn: Connection, client: httpx.Client) -> None:
 def install_controlplane_httpx(conn: Connection, client: httpx.Client) -> None:
     """Make `client` (typically over an `httpx.MockTransport`) the control-plane client."""
     conn._transport.controlplane._client = client
+
+
+def ok_response(body: dict | None = None, status_code: int = 200) -> Mock:
+    """A success response whose raise_for_status() is a no-op and .json() returns `body`."""
+    response = Mock()
+    response.status_code = status_code
+    response.raise_for_status = Mock()
+    response.json.return_value = body or {}
+    return response
+
+
+def error_response(status_code: int) -> Mock:
+    """A response whose raise_for_status() raises an HTTPStatusError of the given code."""
+    response = Mock()
+    response.status_code = status_code
+    inner = Mock()
+    inner.status_code = status_code
+    response.raise_for_status = Mock(
+        side_effect=httpx.HTTPStatusError("boom", request=Mock(), response=inner)
+    )
+    return response
+
+
+def request_answering(response: Mock) -> Mock:
+    """A stand-in for a `Requester` that answers with `response`, applying the `status_exceptions`
+    / `error_prefix` the caller passed just as the real `ServiceClient.request` would."""
+
+    def serve(*args: Any, status_exceptions=None, error_prefix=None, **kwargs: Any) -> Mock:
+        apply_status_policy(response, status_exceptions, error_prefix)
+        return response
+
+    return Mock(side_effect=serve)
+
+
+def failing_request(status_code: int) -> Mock:
+    """A `Requester` stand-in that answers every call with an error `status_code`."""
+    return request_answering(error_response(status_code))
 
 
 @pytest.fixture()
