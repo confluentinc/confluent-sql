@@ -1706,9 +1706,9 @@ class Connection:
         Raises:
             InterfaceError: If the connection is closed.
             ProgrammingError: If no id was seeded and CMK resolution isn't possible -- under BYOIDC
-                (the CMK route doesn't accept a BYOIDC bearer token), with no global key and no
-                oauth login (auth="oauth" lifts the global-key requirement), or with no database
-                name.
+                (the CMK route doesn't accept a BYOIDC bearer token), with no credential for the
+                CMK surface (`ControlPlaneSurface.CMK`: a global key, a cloud_api_key pair, or an
+                auth="oauth" login), or with no database name.
             OperationalError: If no cluster, or more than one cluster, matches the database name.
         """
         if self._closed:
@@ -1717,7 +1717,7 @@ class Connection:
             return self._resolved_kafka_cluster_id
 
         # Probe the CMK surface rather than re-deriving which modes reach it: the credentials
-        # already know (and word) why it is unreachable under BYOIDC or without a global key.
+        # already know (and word) why it is unreachable under BYOIDC or without a CMK credential.
         try:
             self._credentials.for_surface(ControlPlaneSurface.CMK)
         except ProgrammingError as exc:

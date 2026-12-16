@@ -195,7 +195,19 @@ def build_update_payload(
     }
 
 
-def _validate_table_name(table_name: str) -> None:
+def validate_table_name(table_name: str) -> None:
+    """Check that `table_name` is acceptable as a lightning table's topic name.
+
+    The RTCE Topic API accepts a `topic_name` that starts with an ASCII letter followed only by
+    ASCII letters, digits and underscores (`[a-zA-Z][a-zA-Z0-9_]*`, matched against the whole
+    string, so a trailing newline is rejected too). That is narrower than a general Kafka topic
+    name. `RtceApi.enable`, `get`, `update` and `disable` all call this before sending any request
+    (the name goes into the request URL), so a caller such as an adapter can call it up front to
+    reject a table before running any DDL against it.
+
+    Raises:
+        InterfaceError: If `table_name` is not a `str` or does not match the rule above.
+    """
     if not isinstance(table_name, str) or not _TOPIC_NAME_RE.fullmatch(table_name):
         raise InterfaceError(
             f"Invalid table name {table_name!r} for a lightning table: it must start with a "
@@ -203,7 +215,17 @@ def _validate_table_name(table_name: str) -> None:
         )
 
 
-def _validate_description(description: str) -> None:
+def validate_description(description: str) -> None:
+    """Check that `description` is acceptable as a lightning table's description.
+
+    The RTCE Topic API requires a description of 1 to `MAX_DESCRIPTION_LENGTH` (2048) characters.
+    `RtceApi.enable` and `update` call this before sending any request, so a caller such as an
+    adapter can call it up front to reject a description before running any DDL.
+
+    Raises:
+        InterfaceError: If `description` is not a `str`, is empty, or is longer than
+            `MAX_DESCRIPTION_LENGTH` characters.
+    """
     if not isinstance(description, str) or not 1 <= len(description) <= MAX_DESCRIPTION_LENGTH:
         raise InterfaceError(
             f"A lightning table description must be 1 to {MAX_DESCRIPTION_LENGTH} characters."
@@ -286,8 +308,8 @@ class RtceApi(TableEnablementApi[RtceTopic]):
             RtceTopicAlreadyExistsError: If already enabled (HTTP 409).
             OperationalError: On other API errors, on FAILED during a wait, or on wait timeout.
         """
-        _validate_table_name(table_name)
-        _validate_description(description)
+        validate_table_name(table_name)
+        validate_description(description)
         scope = resolve_cloud_scope(
             self._cloud_provider, self._cloud_region, self._endpoint, subject="Lightning tables"
         )
@@ -313,7 +335,7 @@ class RtceApi(TableEnablementApi[RtceTopic]):
             RtceTopicNotFoundError: If not enabled for the topic (HTTP 404).
             OperationalError: On other API errors.
         """
-        _validate_table_name(table_name)
+        validate_table_name(table_name)
         return self._get_enablement(table_name, BACKGROUND)
 
     def update(
@@ -346,8 +368,8 @@ class RtceApi(TableEnablementApi[RtceTopic]):
             RtceTopicNotFoundError: If not enabled for the topic (HTTP 404).
             OperationalError: On other API errors, on FAILED during a wait, or on wait timeout.
         """
-        _validate_table_name(table_name)
-        _validate_description(description)
+        validate_table_name(table_name)
+        validate_description(description)
         payload = build_update_payload(
             description=description,
             environment_id=self._environment_id,
@@ -386,5 +408,5 @@ class RtceApi(TableEnablementApi[RtceTopic]):
             RtceTopicNotFoundError: If not enabled for the topic (HTTP 404).
             OperationalError: On other API errors, or on wait timeout.
         """
-        _validate_table_name(table_name)
+        validate_table_name(table_name)
         self._delete_enablement(table_name, wait_for_removal=wait_for_removal, timeout=timeout)

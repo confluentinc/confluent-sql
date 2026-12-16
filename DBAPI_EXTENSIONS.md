@@ -860,6 +860,23 @@ polling `get` until it `404`s, so a following `DROP TABLE` can't race it: droppi
 drops its backing topic. Pass `wait_for_removal=False` to return as soon as the `DELETE` is
 accepted. Raises `RtceTopicNotFoundError` if it wasn't enabled.
 
+### Validating a table name and description up front
+
+The checks `RtceApi` makes before sending anything are public, so a caller can apply them before
+running any DDL (an adapter, say, rejecting a model before it creates a table that could never
+become a lightning table). Neither needs a connection.
+
+```python
+from confluent_sql.rtce import validate_description, validate_table_name
+
+validate_table_name("orders")       # passes; "orders-v2" or "orders\n" raise InterfaceError
+validate_description("Orders, for the lookup service")   # "" or > 2048 chars raise InterfaceError
+```
+
+`validate_table_name` applies the rule above (`[a-zA-Z][a-zA-Z0-9_]*`, matched against the whole
+name). `validate_description` requires 1 to `MAX_DESCRIPTION_LENGTH` (2048) characters. Both raise
+`InterfaceError`, exactly as `enable()`, `get()`, `update()` and `disable()` do for the same input.
+
 ---
 
 ## Flink Artifacts

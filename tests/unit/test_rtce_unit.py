@@ -19,7 +19,13 @@ from confluent_sql import (
 )
 from confluent_sql.connection import Connection, connect
 from confluent_sql.credentials import ControlPlaneSurface
-from confluent_sql.rtce import build_create_payload, build_update_payload
+from confluent_sql.rtce import (
+    MAX_DESCRIPTION_LENGTH,
+    build_create_payload,
+    build_update_payload,
+    validate_description,
+    validate_table_name,
+)
 from tests.conftest import failing_request, install_controlplane_httpx, ok_response
 
 RESOURCE_PATH = "/rtce/v1/rtce-topics"
@@ -240,6 +246,44 @@ class TestEnable:
             api.enable("orders", description=DESCRIPTION)
 
 
+MALFORMED_TABLE_NAMES = [
+    "",
+    "1abc",
+    "has-dash",
+    "has space",
+    "a.b",
+    "orders#suffix",
+    "orders?x=1",
+    "a/../b",
+    "orders\n",  # `$` alone would accept a trailing newline
+]
+
+
+class TestValidators:
+    """The public validators, called directly as an adapter would before running any DDL."""
+
+    @pytest.mark.parametrize("name", ["orders", "o", "Orders_2024", "a_b_c"])
+    def test_valid_table_name_passes(self, name: str) -> None:
+        validate_table_name(name)
+
+    @pytest.mark.parametrize("name", [*MALFORMED_TABLE_NAMES, None])
+    def test_malformed_table_name_raises(self, name: Any) -> None:
+        with pytest.raises(InterfaceError, match="table name"):
+            validate_table_name(name)
+
+    @pytest.mark.parametrize("length", [1, MAX_DESCRIPTION_LENGTH])
+    def test_description_at_the_length_bounds_passes(self, length: int) -> None:
+        validate_description("x" * length)
+
+    @pytest.mark.parametrize("description", ["", "x" * (MAX_DESCRIPTION_LENGTH + 1), None])
+    def test_description_out_of_bounds_raises(self, description: Any) -> None:
+        with pytest.raises(InterfaceError, match="description"):
+            validate_description(description)
+
+    def test_max_description_length_is_the_api_limit(self) -> None:
+        assert MAX_DESCRIPTION_LENGTH == 2048
+
+
 class TestTableNameValidation:
     """Every method that puts the name in a URL rejects a malformed one before any request (so
     `orders#suffix` can't address `orders` as a URL fragment, nor `x/../y` another resource)."""
@@ -252,20 +296,7 @@ class TestTableNameValidation:
     ]
 
     @pytest.mark.parametrize("call", CALLS)
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "",
-            "1abc",
-            "has-dash",
-            "has space",
-            "a.b",
-            "orders#suffix",
-            "orders?x=1",
-            "a/../b",
-            "orders\n",  # `$` alone would accept a trailing newline
-        ],
-    )
+    @pytest.mark.parametrize("name", MALFORMED_TABLE_NAMES)
     def test_malformed_name_is_rejected_before_any_request(self, call, name: str) -> None:
         api = _api(resolve_kafka_cluster_id=Mock(side_effect=AssertionError("no cluster lookup")))
         api._request = Mock()
