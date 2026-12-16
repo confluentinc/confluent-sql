@@ -18,7 +18,7 @@ from confluent_sql import (
 )
 from confluent_sql.connection import Connection, connect
 from confluent_sql.credentials import ControlPlaneSurface
-from tests.conftest import controlplane_httpx
+from tests.conftest import controlplane_httpx, ok_response
 
 
 def _connect(**overrides: Any) -> Connection:
@@ -37,15 +37,6 @@ def _connect(**overrides: Any) -> Connection:
     }
     kwargs.update(overrides)
     return connect(**kwargs)
-
-
-def _ok_response(body: dict | None = None, status_code: int = 200) -> Mock:
-    """A success response mock whose raise_for_status() is a no-op and .json() returns body."""
-    response = Mock()
-    response.status_code = status_code
-    response.raise_for_status = Mock()
-    response.json.return_value = body or {}
-    return response
 
 
 class TestControlplaneClient:
@@ -106,7 +97,7 @@ class TestResolveKafkaClusterId:
 
     def test_lookup_single_match_and_caches(self) -> None:
         conn = _connect(global_api_key="gk", global_api_secret="gs", database="ProdCluster")
-        page = _ok_response(
+        page = ok_response(
             {"data": [{"id": "lkc-99", "spec": {"display_name": "ProdCluster"}}], "metadata": {}}
         )
         conn._controlplane_request = Mock(return_value=page)
@@ -116,14 +107,14 @@ class TestResolveKafkaClusterId:
 
     def test_zero_match_raises(self) -> None:
         conn = _connect(global_api_key="gk", global_api_secret="gs", database="Missing")
-        conn._controlplane_request = Mock(return_value=_ok_response({"data": [], "metadata": {}}))
+        conn._controlplane_request = Mock(return_value=ok_response({"data": [], "metadata": {}}))
         with pytest.raises(OperationalError, match="No Kafka cluster named 'Missing'"):
             conn._resolve_kafka_cluster_id()
 
     def test_multi_match_raises_listing_ids(self) -> None:
         conn = _connect(global_api_key="gk", global_api_secret="gs", database="Dup")
         conn._controlplane_request = Mock(
-            return_value=_ok_response(
+            return_value=ok_response(
                 {
                     "data": [
                         {"id": "lkc-a", "spec": {"display_name": "Dup"}},
@@ -150,13 +141,13 @@ class TestResolveKafkaClusterId:
 
     def test_lookup_paginates(self) -> None:
         conn = _connect(global_api_key="gk", global_api_secret="gs", database="OnPage2")
-        page1 = _ok_response(
+        page1 = ok_response(
             {
                 "data": [{"id": "lkc-1", "spec": {"display_name": "Other"}}],
                 "metadata": {"next": "https://api.confluent.cloud/cmk/v2/clusters?page_token=tok2"},
             }
         )
-        page2 = _ok_response(
+        page2 = ok_response(
             {"data": [{"id": "lkc-2", "spec": {"display_name": "OnPage2"}}], "metadata": {}}
         )
         conn._controlplane_request = Mock(side_effect=[page1, page2])
@@ -172,13 +163,13 @@ class TestResolveOrganizationId:
     def test_lookup_single_org_returns_it(self) -> None:
         conn = _connect(global_api_key="gk", global_api_secret="gs")
         conn._controlplane_request = Mock(
-            return_value=_ok_response({"data": [{"id": "org-99"}], "metadata": {}})
+            return_value=ok_response({"data": [{"id": "org-99"}], "metadata": {}})
         )
         assert conn._resolve_organization_id() == "org-99"
 
     def test_lookup_paginates_and_reads_display_names(self) -> None:
         conn = _connect(global_api_key="gk", global_api_secret="gs")
-        page1 = _ok_response(
+        page1 = ok_response(
             {
                 "data": [{"id": "org-1", "display_name": "First"}],
                 "metadata": {
@@ -186,14 +177,14 @@ class TestResolveOrganizationId:
                 },
             }
         )
-        page2 = _ok_response({"data": [{"id": "org-2"}], "metadata": {}})
+        page2 = ok_response({"data": [{"id": "org-2"}], "metadata": {}})
         conn._controlplane_request = Mock(side_effect=[page1, page2])
         assert conn._lookup_organizations() == [("org-1", "First"), ("org-2", None)]
         assert conn._controlplane_request.call_count == 2
 
     def test_zero_orgs_raises(self) -> None:
         conn = _connect(global_api_key="gk", global_api_secret="gs")
-        conn._controlplane_request = Mock(return_value=_ok_response({"data": [], "metadata": {}}))
+        conn._controlplane_request = Mock(return_value=ok_response({"data": [], "metadata": {}}))
         with pytest.raises(
             OperationalError,
             match="No organizations visible to this credential; cannot infer organization_id.",
@@ -204,7 +195,7 @@ class TestResolveOrganizationId:
     def test_multiple_orgs_raises_ambiguous_error_naming_candidates(self) -> None:
         conn = _connect(global_api_key="gk", global_api_secret="gs")
         conn._controlplane_request = Mock(
-            return_value=_ok_response(
+            return_value=ok_response(
                 {
                     "data": [{"id": "org-a", "display_name": "Alpha"}, {"id": "org-b"}],
                     "metadata": {},

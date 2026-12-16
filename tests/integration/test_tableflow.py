@@ -8,6 +8,7 @@ does not ship.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from collections.abc import Generator
 from datetime import datetime
@@ -90,22 +91,11 @@ def tableflow_connection(load_env_file) -> Generator[Connection, None, None]:
 
 
 @pytest.fixture()
-def tableflow_table_name(
-    tableflow_connection: Connection, filtered_username: str, worker_id: str
-) -> Generator[str, None, None]:
-    """A unique table name, dropped on teardown via the still-open tableflow_connection.
-
-    Depends on tableflow_connection so it tears down first (reverse setup order), keeping the
-    connection alive for the DROP.
-    """
+def tableflow_table_name(filtered_username: str, worker_id: str) -> str:
+    """A unique table name. Not dropped here: the arc test owns the table, so it can gate the DROP
+    on confirmed Tableflow removal."""
     stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
-    name = f"confluentsql_pytest_{filtered_username}_{worker_id}_tableflow_{stamp}"
-    yield name
-    with tableflow_connection.closing_cursor() as cursor:
-        try:
-            cursor.execute(f"DROP TABLE IF EXISTS `{name}`")
-        except Exception as e:
-            print(f"Error dropping table {name} during teardown: {e}")
+    return f"confluentsql_pytest_{filtered_username}_{worker_id}_tableflow_{stamp}"
 
 
 @pytest.mark.slow
@@ -120,19 +110,18 @@ class TestTableflowLifecycle:
         conn = tableflow_connection
         table = tableflow_table_name
 
-        # Create the Flink table (and its backing Kafka topic) Tableflow will materialize.
-        conn.execute_snapshot_ddl(f"CREATE TABLE `{table}` (id INT, description STRING)")
-
         tableflow = conn.get_tableflow_api()
-        tableflow_enabled = False
         try:
+            # Create the Flink table (and its backing Kafka topic) Tableflow will materialize.
+            # Inside the try: the CREATE can succeed server-side and still raise here (its
+            # completion wait failing), and the table must not outlive the test.
+            conn.execute_snapshot_ddl(f"CREATE TABLE `{table}` (id INT, description STRING)")
             topic = tableflow.enable(
                 table,
                 table_formats=TableFormat.ICEBERG,
                 storage=ManagedStorage(),
                 wait_for_running=True,
             )
-            tableflow_enabled = True
             assert topic.phase is TableflowPhase.RUNNING
 
             # Push data through, then re-check health: Tableflow stayed RUNNING with no failing
@@ -143,11 +132,16 @@ class TestTableflowLifecycle:
             refreshed = tableflow.get(table)
             assert refreshed.phase is TableflowPhase.RUNNING
             assert refreshed.status.failing_table_formats == []
+
+            tableflow.disable(table, wait_for_removal=True)
+            with pytest.raises(confluent_sql.TableflowTopicNotFoundError):
+                tableflow.get(table)
         finally:
-            # Gate the DROP on confirmed Tableflow removal: dropping the table drops its backing
-            # topic, which would otherwise race an active materialization.
-            if tableflow_enabled:
+            # Always try to disable, even if enable() raised: it may have been accepted and then
+            # timed out or gone FAILED. A 404 means nothing is left to remove. Any other failure
+            # propagates and skips the DROP, since dropping the table drops its backing topic,
+            # which must not race an active materialization.
+            with contextlib.suppress(confluent_sql.TableflowTopicNotFoundError):
                 tableflow.disable(table, wait_for_removal=True)
-                with pytest.raises(confluent_sql.TableflowTopicNotFoundError):
-                    tableflow.get(table)
-            # The table itself is dropped by the tableflow_table_name fixture teardown.
+            with conn.closing_cursor() as cursor:
+                cursor.execute(f"DROP TABLE IF EXISTS `{table}`")
