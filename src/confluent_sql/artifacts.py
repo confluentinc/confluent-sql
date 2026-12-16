@@ -11,10 +11,9 @@ connection's environment and scope, so it never depends on `Connection` itself.
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import PurePath
-from typing import NamedTuple, Union
+from typing import Union
 from urllib.parse import quote
 
 import httpx
@@ -25,11 +24,11 @@ from .exceptions import (
     ArtifactNotFoundError,
     InterfaceError,
     OperationalError,
-    ProgrammingError,
 )
 from .polling import poll_until
 from .retry import call_with_retries
 from .service_client import Requester, StatusExceptions, raise_for_status_as_operational_error
+from .transport import CloudScope, resolve_cloud_scope
 from .types import StrAnyDict
 from .utils import ExtensibleEnum, next_page_token
 
@@ -363,52 +362,13 @@ def build_create_payload(
     return payload
 
 
-class ArtifactScope(NamedTuple):
-    """The cloud and region artifacts are scoped to (cloud upper-cased, as the API spells it)."""
-
-    cloud: str
-    region: str
-
-
-# Both captured labels are plain DNS labels; hosts are case-insensitive.
-_FLINK_ENDPOINT_CLOUD_RE = re.compile(
-    r"^https://flink\.([a-z0-9-]+)\.([a-z0-9-]+)\.(?:private\.)?confluent\.cloud$",
-    re.IGNORECASE,
-)
-
-
-def resolve_artifact_scope(
-    cloud_provider: str | None, cloud_region: str | None, endpoint: str | None
-) -> ArtifactScope:
-    """The `ArtifactScope` for a connection: its `cloud_provider`/`cloud_region` arguments (honored
-    even alongside an explicit `endpoint`, e.g. for private-link endpoints), else parsed from a
-    standard `https://flink.<region>.<cloud>.confluent.cloud` endpoint.
-
-    Raises:
-        ProgrammingError: If neither source yields both a cloud and a region.
-    """
-    cloud, region = cloud_provider, cloud_region
-    if not (cloud and region):
-        match = _FLINK_ENDPOINT_CLOUD_RE.match(endpoint or "")
-        if match:
-            region, cloud = (label.lower() for label in match.groups())
-    if not (cloud and region):
-        raise ProgrammingError(
-            "Artifacts are scoped to a cloud and region, which can't be determined from this "
-            "connection's endpoint. Pass cloud_provider and cloud_region to connect() (they're "
-            "honored alongside endpoint, e.g. for private-link endpoints), or use a standard "
-            "https://flink.<region>.<cloud>.confluent.cloud endpoint."
-        )
-    return ArtifactScope(cloud.upper(), region)
-
-
 class ArtifactsApi:
     """Artifact lifecycle, obtained from `Connection.get_artifacts_api()`. Create is
     synchronous; delete blocks by default (`wait_for_removal`).
 
     `request` sends to the Artifacts routes (retrying GETs, never logging bodies -- see
     `Connection`). The scope is resolved from `cloud_provider`/`cloud_region`/`endpoint` (see
-    `resolve_artifact_scope`) on each use rather than at construction, so a connection whose scope
+    `resolve_cloud_scope`) on each use rather than at construction, so a connection whose scope
     can't be determined still gets its API and fails only when an artifact call needs it.
     """
 
@@ -430,8 +390,10 @@ class ArtifactsApi:
         self._cloud_region = cloud_region
         self._endpoint = endpoint
 
-    def _artifact_scope(self) -> ArtifactScope:
-        return resolve_artifact_scope(self._cloud_provider, self._cloud_region, self._endpoint)
+    def _scope(self) -> CloudScope:
+        return resolve_cloud_scope(
+            self._cloud_provider, self._cloud_region, self._endpoint, subject="Artifacts"
+        )
 
     def _artifact_path(self, artifact_id: str) -> str:
         """The item path, with `artifact_id` percent-encoded so it can't alter the route (e.g.
@@ -441,7 +403,7 @@ class ArtifactsApi:
         return f"{self._ARTIFACTS_PATH}/{quote(artifact_id, safe='')}"
 
     def _scope_params(self, *, with_environment: bool = True) -> dict[str, str]:
-        cloud, region = self._artifact_scope()
+        cloud, region = self._scope()
         params = {Fields.CLOUD: cloud, Fields.REGION: region}
         if with_environment:
             params[Fields.ENVIRONMENT] = self._environment_id
@@ -449,7 +411,7 @@ class ArtifactsApi:
 
     def _get_upload_url(self, content_format: ArtifactContentFormat | str) -> PresignedUploadUrl:
         """Request a presigned upload target."""
-        cloud, region = self._artifact_scope()
+        cloud, region = self._scope()
         payload = build_presign_payload(
             content_format=_normalize_content_format(content_format),
             cloud=cloud,
@@ -545,7 +507,7 @@ class ArtifactsApi:
         Raises:
             InterfaceError: On a bad argument, or if `file` can't be read.
             ProgrammingError: If no global or cloud API key is available, or the cloud/region
-                can't be determined (see `resolve_artifact_scope`).
+                can't be determined (see `resolve_cloud_scope`).
             ArtifactAlreadyExistsError: If `display_name` is taken (HTTP 409, or the API's HTTP 400
                 "name should be unique").
             OperationalError: On other API errors, or if the upload fails.
@@ -565,7 +527,7 @@ class ArtifactsApi:
         target = self._get_upload_url(fmt)
         self._upload(target, file, upload_timeout=upload_timeout, retry=upload_retry)
 
-        cloud, region = self._artifact_scope()
+        cloud, region = self._scope()
         payload = build_create_payload(
             display_name=display_name,
             upload_id=target.upload_id,
@@ -609,7 +571,7 @@ class ArtifactsApi:
         Raises:
             InterfaceError: If `artifact_id` is unusable, or the connection is closed.
             ProgrammingError: If no global or cloud API key is available, or the cloud/region
-                can't be determined (see `resolve_artifact_scope`).
+                can't be determined (see `resolve_cloud_scope`).
             ArtifactNotFoundError: If the artifact doesn't exist (HTTP 404).
             OperationalError: On other API errors, a network failure, or an unparseable response.
         """
@@ -643,7 +605,7 @@ class ArtifactsApi:
         Raises:
             InterfaceError: If `runtime_language` is unknown, or the connection is closed.
             ProgrammingError: If no global or cloud API key is available, or the cloud/region
-                can't be determined (see `resolve_artifact_scope`).
+                can't be determined (see `resolve_cloud_scope`).
             OperationalError: On API errors, a network failure, an unparseable response, or a
                 server that repeats the previous page token.
         """
@@ -703,7 +665,7 @@ class ArtifactsApi:
         Raises:
             InterfaceError: If `artifact_id` is unusable, or the connection is closed.
             ProgrammingError: If no global or cloud API key is available, or the cloud/region
-                can't be determined (see `resolve_artifact_scope`).
+                can't be determined (see `resolve_cloud_scope`).
             ArtifactNotFoundError: If the artifact doesn't exist (HTTP 404).
             OperationalError: On other API errors or a network failure, or if the artifact is
                 still present after `timeout` seconds.

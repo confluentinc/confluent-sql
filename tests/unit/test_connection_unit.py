@@ -1018,6 +1018,26 @@ class TestConnectChecks:
         payload = request_mock.call_args.kwargs["json"]
         assert payload["organization_id"] == "org-99"
 
+    def test_infers_organization_id_from_cloud_key_at_connect(self, mocker):
+        """A cloud key (no global key) may omit organization_id too: it lists organizations."""
+        mock_response = mocker.Mock()
+        mock_response.json.return_value = {"data": [{"id": "org-77"}], "metadata": {}}
+        request = mocker.patch.object(ServiceClient, "request", return_value=mock_response)
+
+        conn = connect(
+            environment_id="env-id",
+            organization_id="",
+            cloud_provider="aws",
+            cloud_region="us-east-1",
+            flink_api_key="fk",
+            flink_api_secret="fs",
+            cloud_api_key="ck",
+            cloud_api_secret="cs",
+        )
+
+        assert conn.organization_id == "org-77"
+        assert request.call_args.args[0] == "/org/v2/organizations"
+
     def test_organization_id_resolved_once_and_cached(self, mocker):
         """The /org/v2 lookup fires at most once per connection, even across repeated access."""
         mock_response = mocker.Mock()
