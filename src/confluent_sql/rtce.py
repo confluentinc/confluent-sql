@@ -247,12 +247,13 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         return RtceTopic.from_response(data)
 
     @staticmethod
-    def _name_of(topic: RtceTopic) -> str:
-        return topic.spec.topic_name
+    def _name_of(enablement: RtceTopic) -> str:
+        return enablement.spec.topic_name
 
     @staticmethod
-    def _failure_detail(topic: RtceTopic) -> str:
-        return " ".join(p for p in (topic.status.error_message, topic.status.resolution) if p)
+    def _failure_detail(enablement: RtceTopic) -> str:
+        status = enablement.status
+        return " ".join(p for p in (status.error_message, status.resolution) if p)
 
     def enable(
         self,

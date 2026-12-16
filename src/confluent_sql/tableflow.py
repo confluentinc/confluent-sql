@@ -618,15 +618,16 @@ class TableflowApi(TableEnablementApi[TableflowTopic]):
         return TableflowTopic.from_response(data)
 
     @staticmethod
-    def _name_of(topic: TableflowTopic) -> str:
-        return topic.spec.display_name
+    def _name_of(enablement: TableflowTopic) -> str:
+        return enablement.spec.display_name
 
     @staticmethod
-    def _failure_detail(topic: TableflowTopic) -> str:
+    def _failure_detail(enablement: TableflowTopic) -> str:
+        status = enablement.status
         failing = "; ".join(
-            f"{f.format.value}: {f.error_message}" for f in topic.status.failing_table_formats
+            f"{f.format.value}: {f.error_message}" for f in status.failing_table_formats
         )
-        return f"{topic.status.error_message or ''} {failing}"
+        return f"{status.error_message or ''} {failing}"
 
     def enable(
         self,

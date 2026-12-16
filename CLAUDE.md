@@ -91,6 +91,26 @@ Exemplars: `Connection.stop_statement` / `Cursor.stop_statement` (`wait_for_stop
 `execute_streaming_ddl`) block unconditionally and offer no opt-out — that's also acceptable when a
 non-blocking variant would be meaningless.
 
+## Checks to run before pushing
+
+CI (`.semaphore/semaphore.yml`) gates on exactly this, so run exactly this locally:
+
+```
+uv run --frozen ruff format --check
+uv run --frozen ruff check
+uv run --frozen pyright
+uv run --frozen pytest -m unit
+```
+
+A developer's clone may carry a `.git/hooks/pre-push` running those same four steps, but hooks are
+not versioned: don't assume one exists, and don't skip the steps because a push might be gated.
+CI also runs the unit tests on every supported Python (3.11-3.15), not just the local one.
+
+The type checker is **pyright**, not mypy: mypy doesn't check things pyright does (for example
+override parameter names), so a clean mypy run proves nothing here. `ruff format` (without
+`--check`) and `ruff check --fix` apply the fixes. Integration tests hit the live service and create
+real resources, so don't run them unprompted.
+
 ## `unit` / `integration` markers are automatic
 
 Never write `@pytest.mark.unit` or `@pytest.mark.integration`. The root `tests/conftest.py`
