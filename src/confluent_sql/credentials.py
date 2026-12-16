@@ -442,7 +442,7 @@ class ConnectionCredentials:
         self._oauth_provider = provider
         self._flink_auth = provider.data_plane_auth
         self._byoidc = False
-        # One control-plane token reaches Tableflow, Connect, Artifact, and CMK alike -- the
+        # One control-plane token reaches Tableflow, Connect, Artifacts, RTCE, and CMK alike -- the
         # capability gain over API-key mode, which needs a separate credential per surface.
         # Safe to share the same httpx.Auth object across every client: it holds no per-client
         # state, only a reference back to the shared, lock-guarded provider.
@@ -460,8 +460,8 @@ class ConnectionCredentials:
         """The credential for one control-plane surface.
 
         A global key covers every surface; without one each takes only its own dedicated key pair
-        (a Tableflow-scoped key isn't valid for artifact routes, and so on). Under oauth mode they
-        all share one control-plane token view.
+        (a Tableflow-scoped key isn't valid for Artifacts or RTCE routes, and so on). Under oauth
+        mode they all share one control-plane token view.
 
         Raises:
             ProgrammingError: If no usable credential exists for the surface; worded for BYOIDC

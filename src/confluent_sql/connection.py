@@ -229,12 +229,13 @@ def connect(  # noqa: PLR0913
             endpoint URL here (`"https://flink.us-east-2.aws.private.confluent.cloud"` for example,
             but cases and private networking technologies vary).
 
-            When using Artifacts alongside `endpoint`, also pass `cloud_provider` and
-            `cloud_region`: artifact calls are scoped by them, and they cannot be derived from a
-            custom endpoint. They do not alter the endpoint used for Flink requests.
+            When using Artifacts or Lightning tables alongside `endpoint`, also pass
+            `cloud_provider` and `cloud_region`: those calls are scoped by them, and they cannot
+            be derived from a custom endpoint. They do not alter the endpoint used for Flink
+            requests.
         controlplane_endpoint: Base URL for the Confluent Cloud control plane (Tableflow, Connect,
-            Artifact, and CMK routes), distinct from the Flink gateway `endpoint`. Defaults to
-            "https://api.confluent.cloud". A trailing slash is stripped if provided.
+            Artifacts, RTCE, and CMK routes), distinct from the Flink gateway `endpoint`. Defaults
+            to "https://api.confluent.cloud". A trailing slash is stripped if provided.
         result_page_fetch_pause_millis: Maximum milliseconds to wait between fetching pages of
             statement results (per statement). Defaults to 100ms. Prevents tight loops of requests
             to the statement results API when consuming results for a statement, especially when
@@ -376,7 +377,7 @@ class Connection:
     """Cloud provider ("aws", "gcp", "azure") as passed to connect(), or inferred lowercased from
     the database's cluster via CMK (#310); None when only an endpoint was given. Kept alongside an
     explicit endpoint, where it wins over parsing the endpoint -- see
-    `artifacts.resolve_artifact_scope`. Exposed as the `cloud_provider` property."""
+    `transport.resolve_cloud_scope`. Exposed as the `cloud_provider` property."""
     _cloud_region: str | None
     """Cloud region (e.g. "us-east-2") as passed to connect(), or inferred from the database's
     cluster via CMK (#310); None when only an endpoint was given. Without an endpoint it is set
@@ -458,9 +459,10 @@ class Connection:
                 endpoint URL here (`"https://flink.us-east-2.aws.private.confluent.cloud"` for
                 example, but cases and private networking technologies vary).
 
-                When using Artifacts alongside `endpoint`, also pass `cloud_provider` and
-                `cloud_region`: artifact calls are scoped by them, and they cannot be derived
-                from a custom endpoint. They do not alter the endpoint used for Flink requests.
+                When using Artifacts or Lightning tables alongside `endpoint`, also pass
+                `cloud_provider` and `cloud_region`: those calls are scoped by them, and they
+                cannot be derived from a custom endpoint. They do not alter the endpoint used for
+                Flink requests.
             organization_id: Organization ID. Optional under `auth="oauth"` or with a
                 global or cloud API key pair, in which case the organizations the
                 credential can reach are listed (`GET /org/v2/organizations`): exactly one is
@@ -486,8 +488,8 @@ class Connection:
                 (`AmbiguousClusterError`) or to skip the lookup. See `connect()`.
             local_time_zone: Seeds the read/write `local_time_zone` property (optional). See the
                 property's docstring for the precedence rules and mutation semantics.
-            controlplane_endpoint: Base URL for the control plane (Tableflow, Connect, Artifact,
-                CMK). Defaults to "https://api.confluent.cloud". Trailing slash stripped if
+            controlplane_endpoint: Base URL for the control plane (Tableflow, Connect, Artifacts,
+                RTCE, CMK). Defaults to "https://api.confluent.cloud". Trailing slash stripped if
                 provided.
             result_page_fetch_pause_millis: Milliseconds to possibly wait between fetching pages of
                 statement results. Defaults to 100ms. If most recent fetch of results for a
@@ -576,7 +578,7 @@ class Connection:
         self._statements_api = None
         self._artifacts_api = None
         # Kept even alongside an explicit endpoint: the endpoint still decides where requests go,
-        # but `resolve_artifact_scope` prefers these over parsing the host, which private-link
+        # but `resolve_cloud_scope` prefers these over parsing the host, which private-link
         # endpoints (extra domain label) don't allow.
         self._cloud_provider = cloud_provider or None
         self._cloud_region = cloud_region or None

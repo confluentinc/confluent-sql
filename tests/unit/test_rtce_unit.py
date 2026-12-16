@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import Mock
 
-import httpx
 import pytest
 
 from confluent_sql import (
@@ -20,10 +19,8 @@ from confluent_sql import (
 )
 from confluent_sql.connection import Connection, connect
 from confluent_sql.credentials import ControlPlaneSurface
-from confluent_sql.exceptions import RequestTimeoutError
 from confluent_sql.rtce import build_create_payload, build_update_payload
-from confluent_sql.service_client import apply_status_policy
-from tests.conftest import install_controlplane_httpx
+from tests.conftest import failing_request, install_controlplane_httpx, ok_response
 
 TOPICS_PATH = "/rtce/v1/rtce-topics"
 DESCRIPTION = "orders, for the lookup service"
@@ -44,39 +41,6 @@ def _connect(**overrides: Any) -> Connection:
     }
     kwargs.update(overrides)
     return connect(**kwargs)
-
-
-def _ok_response(body: dict | None = None, status_code: int = 200) -> Mock:
-    response = Mock()
-    response.status_code = status_code
-    response.raise_for_status = Mock()
-    response.json.return_value = body or {}
-    return response
-
-
-def _error_response(status_code: int) -> Mock:
-    response = Mock()
-    response.status_code = status_code
-
-    def _raise() -> None:
-        inner = Mock()
-        inner.status_code = status_code
-        raise httpx.HTTPStatusError("boom", request=Mock(), response=inner)
-
-    response.raise_for_status = _raise
-    return response
-
-
-def _failing_request(status_code: int) -> Mock:
-    """A `Requester` stand-in answering `status_code`, applying the caller's status policy as the
-    real `ServiceClient.request` would."""
-    response = _error_response(status_code)
-
-    def serve(*args: Any, status_exceptions=None, error_prefix=None, **kwargs: Any) -> Mock:
-        apply_status_policy(response, status_exceptions, error_prefix)
-        return response
-
-    return Mock(side_effect=serve)
 
 
 def _topic_body(*, topic_name: str = "orders", phase: str = "PENDING", **status: Any) -> dict:
@@ -181,7 +145,7 @@ class TestPayloadBuilders:
 class TestEnable:
     def test_posts_expected_body(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         topic = api.enable("orders", description=DESCRIPTION, wait_for_active=False)
         args, kwargs = api._request.call_args
         assert args[0] == TOPICS_PATH
@@ -193,7 +157,7 @@ class TestEnable:
 
     def test_409_raises_already_exists(self) -> None:
         api = _api()
-        api._request = _failing_request(409)
+        api._request = failing_request(409)
         with pytest.raises(RtceTopicAlreadyExistsError) as exc:
             api.enable("orders", description=DESCRIPTION)
         assert exc.value.table_name == "orders"
@@ -227,29 +191,22 @@ class TestEnable:
             cloud_region=None,
             endpoint="https://flink.us-east-2.aws.confluent.cloud",
         )
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         api.enable("orders", description=DESCRIPTION, wait_for_active=False)
         assert api._request.call_args.kwargs["json"]["spec"]["region"] == "us-east-2"
 
     def test_blocks_for_active_by_default(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         _no_sleep(mocker)
         api._get_topic = Mock(  # type: ignore[method-assign]
             return_value=RtceTopic.from_response(_topic_body(phase="ACTIVE"))
         )
         assert api.enable("orders", description=DESCRIPTION).phase is RtcePhase.ACTIVE
 
-    def test_already_active_response_skips_polling(self) -> None:
-        api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(phase="ACTIVE"), 202))
-        api._get_topic = Mock()  # type: ignore[method-assign]
-        assert api.enable("orders", description=DESCRIPTION).phase is RtcePhase.ACTIVE
-        api._get_topic.assert_not_called()
-
     def test_degraded_is_not_settled(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         _no_sleep(mocker, 2)
         api._get_topic = Mock(  # type: ignore[method-assign]
             side_effect=[
@@ -260,39 +217,20 @@ class TestEnable:
         assert api.enable("orders", description=DESCRIPTION).phase is RtcePhase.ACTIVE
         assert api._get_topic.call_count == 2
 
-    def test_wait_survives_a_timed_out_poll(self, mocker) -> None:
-        api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
-        _no_sleep(mocker, 2)
-        api._get_topic = Mock(  # type: ignore[method-assign]
-            side_effect=[
-                RequestTimeoutError("slow"),
-                RtceTopic.from_response(_topic_body(phase="ACTIVE")),
-            ]
-        )
-        assert api.enable("orders", description=DESCRIPTION).phase is RtcePhase.ACTIVE
-
     def test_failed_raises_with_error_and_resolution(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         _no_sleep(mocker)
         failed = _topic_body(phase="FAILED", error_message="topic gone", resolution="recreate it")
         api._get_topic = Mock(return_value=RtceTopic.from_response(failed))  # type: ignore[method-assign]
         with pytest.raises(OperationalError, match="topic gone.*recreate it"):
             api.enable("orders", description=DESCRIPTION)
 
-    def test_wait_times_out(self, mocker) -> None:
-        api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
-        mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
-        with pytest.raises(OperationalError, match="did not reach ACTIVE within"):
-            api.enable("orders", description=DESCRIPTION)
-
 
 class TestGet:
     def test_gets_with_environment_and_cluster_params(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(phase="ACTIVE")))
+        api._request = Mock(return_value=ok_response(_topic_body(phase="ACTIVE")))
         topic = api.get("orders")
         args, kwargs = api._request.call_args
         assert args[0] == f"{TOPICS_PATH}/orders"
@@ -301,7 +239,7 @@ class TestGet:
 
     def test_404_raises_not_found(self) -> None:
         api = _api()
-        api._request = _failing_request(404)
+        api._request = failing_request(404)
         with pytest.raises(RtceTopicNotFoundError) as exc:
             api.get("orders")
         assert exc.value.table_name == "orders"
@@ -310,7 +248,7 @@ class TestGet:
 class TestUpdate:
     def test_patches_description(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(phase="ACTIVE")))
+        api._request = Mock(return_value=ok_response(_topic_body(phase="ACTIVE")))
         api.update("orders", description="new", wait_for_active=False)
         args, kwargs = api._request.call_args
         assert args[0] == f"{TOPICS_PATH}/orders"
@@ -319,7 +257,7 @@ class TestUpdate:
 
     def test_404_raises_not_found(self) -> None:
         api = _api()
-        api._request = _failing_request(404)
+        api._request = failing_request(404)
         with pytest.raises(RtceTopicNotFoundError):
             api.update("orders", description="new")
 
@@ -334,7 +272,7 @@ class TestUpdate:
 class TestDisable:
     def test_deletes_with_params_then_waits_for_404(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         _no_sleep(mocker, 2)
         api._get_topic = Mock(  # type: ignore[method-assign]
             side_effect=[
@@ -351,25 +289,15 @@ class TestDisable:
 
     def test_no_wait_returns_after_the_delete(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         api._get_topic = Mock()  # type: ignore[method-assign]
         api.disable("orders", wait_for_removal=False)
         api._get_topic.assert_not_called()
 
     def test_404_raises_not_found(self) -> None:
         api = _api()
-        api._request = _failing_request(404)
+        api._request = failing_request(404)
         with pytest.raises(RtceTopicNotFoundError):
-            api.disable("orders")
-
-    def test_removal_wait_times_out(self, mocker) -> None:
-        api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
-        mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
-        api._get_topic = Mock(  # type: ignore[method-assign]
-            return_value=RtceTopic.from_response(_topic_body(phase="DELETING"))
-        )
-        with pytest.raises(OperationalError, match="was not removed within"):
             api.disable("orders")
 
 

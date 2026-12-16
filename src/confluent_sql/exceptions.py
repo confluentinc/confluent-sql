@@ -324,7 +324,21 @@ class ClusterMismatchError(OperationalError):
         return [parameter for parameter, _, _ in self.mismatches]
 
 
-class TableflowTopicNotFoundError(OperationalError):
+class TableTopicError(OperationalError):
+    """
+    Base for errors about the control-plane resource attached to one table's Kafka topic
+    (Tableflow, lightning tables).
+
+    Attributes:
+        table_name: The Flink table / Kafka topic name the error is about.
+    """
+
+    def __init__(self, message: str, table_name: str):
+        super().__init__(message)
+        self.table_name = table_name
+
+
+class TableflowTopicNotFoundError(TableTopicError):
     """
     Exception raised when a Tableflow topic does not exist for a table's Kafka topic.
 
@@ -336,12 +350,8 @@ class TableflowTopicNotFoundError(OperationalError):
         table_name: The Flink table / Kafka topic name that had no Tableflow topic.
     """
 
-    def __init__(self, message: str, table_name: str):
-        super().__init__(message)
-        self.table_name = table_name
 
-
-class TableflowTopicAlreadyExistsError(OperationalError):
+class TableflowTopicAlreadyExistsError(TableTopicError):
     """
     Exception raised when enabling Tableflow on a topic that already has it enabled.
 
@@ -351,12 +361,8 @@ class TableflowTopicAlreadyExistsError(OperationalError):
         table_name: The Flink table / Kafka topic name that already had Tableflow enabled.
     """
 
-    def __init__(self, message: str, table_name: str):
-        super().__init__(message)
-        self.table_name = table_name
 
-
-class RtceTopicNotFoundError(OperationalError):
+class RtceTopicNotFoundError(TableTopicError):
     """
     Exception raised when a lightning table (RTCE topic) does not exist for a table's Kafka topic.
 
@@ -368,12 +374,8 @@ class RtceTopicNotFoundError(OperationalError):
         table_name: The Flink table / Kafka topic name that had no RTCE topic.
     """
 
-    def __init__(self, message: str, table_name: str):
-        super().__init__(message)
-        self.table_name = table_name
 
-
-class RtceTopicAlreadyExistsError(OperationalError):
+class RtceTopicAlreadyExistsError(TableTopicError):
     """
     Exception raised when enabling lightning tables on a topic that already has them enabled.
 
@@ -382,10 +384,6 @@ class RtceTopicAlreadyExistsError(OperationalError):
     Attributes:
         table_name: The Flink table / Kafka topic name that already had an RTCE topic.
     """
-
-    def __init__(self, message: str, table_name: str):
-        super().__init__(message)
-        self.table_name = table_name
 
 
 class ConnectorNotFoundError(OperationalError):

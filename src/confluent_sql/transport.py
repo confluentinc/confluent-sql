@@ -14,19 +14,20 @@ what lets the Flink endpoint and the data-plane path be settled late in `Connect
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
 from .connect_options import Timeouts
 from .credentials import ConnectionCredentials
-from .exceptions import InterfaceError, InternalError
+from .exceptions import InterfaceError, InternalError, ProgrammingError
 from .service_client import ServiceClient
 
 DEFAULT_CONTROLPLANE_ENDPOINT = "https://api.confluent.cloud"
-"""Control-plane host (Tableflow, Connect, Artifact, CMK) -- distinct from the Flink gateway. Also
-the host for artifact routes (`/artifact/v1`); `controlplane_endpoint` redirects them."""
+"""Control-plane host (Tableflow, Connect, Artifacts, RTCE, CMK) -- distinct from the Flink gateway.
+Also the host for artifact routes (`/artifact/v1`); `controlplane_endpoint` redirects them."""
 
 _MAX_USER_AGENT_LENGTH = 100
 
@@ -34,6 +35,51 @@ _MAX_USER_AGENT_LENGTH = 100
 def flink_endpoint_for(cloud_provider: str, cloud_region: str) -> str:
     """The public Flink gateway URL for a cloud provider and region."""
     return f"https://flink.{cloud_region}.{cloud_provider}.confluent.cloud"
+
+
+class CloudScope(NamedTuple):
+    """The cloud and region a scoped control-plane API (artifacts, lightning tables) addresses
+    (cloud upper-cased, as those APIs spell it)."""
+
+    cloud: str
+    region: str
+
+
+# Both captured labels are plain DNS labels; hosts are case-insensitive.
+_FLINK_ENDPOINT_CLOUD_RE = re.compile(
+    r"^https://flink\.([a-z0-9-]+)\.([a-z0-9-]+)\.(?:private\.)?confluent\.cloud$",
+    re.IGNORECASE,
+)
+
+
+def resolve_cloud_scope(
+    cloud_provider: str | None,
+    cloud_region: str | None,
+    endpoint: str | None,
+    *,
+    subject: str,
+) -> CloudScope:
+    """The `CloudScope` for a connection: its `cloud_provider`/`cloud_region` arguments (honored
+    even alongside an explicit `endpoint`, e.g. for private-link endpoints), else parsed from a
+    standard `https://flink.<region>.<cloud>.confluent.cloud` endpoint. `subject` names the caller
+    in the error ("Artifacts", "Lightning tables").
+
+    Raises:
+        ProgrammingError: If neither source yields both a cloud and a region.
+    """
+    cloud, region = cloud_provider, cloud_region
+    if not (cloud and region):
+        match = _FLINK_ENDPOINT_CLOUD_RE.match(endpoint or "")
+        if match:
+            region, cloud = (label.lower() for label in match.groups())
+    if not (cloud and region):
+        raise ProgrammingError(
+            f"{subject} are scoped to a cloud and region, which can't be determined from this "
+            "connection's endpoint. Pass cloud_provider and cloud_region to connect() (they're "
+            "honored alongside endpoint, e.g. for private-link endpoints), or use a standard "
+            "https://flink.<region>.<cloud>.confluent.cloud endpoint."
+        )
+    return CloudScope(cloud.upper(), region)
 
 
 CLOUD_INFERENCE_HINT = (
@@ -54,11 +100,11 @@ def resolve_flink_endpoint(
     duplicate it, so direct `Connection()` construction and `connect()` report the same errors.
 
     Precedence: an explicit endpoint (trusted as given; a provider or region beside it only scopes
-    artifact calls, #319, so supplying them there is legitimate), then a complete provider and
-    region pair (both trusted, no requests), then, if `can_infer`, inference from the database's
-    Kafka cluster via CMK (#310), which fills in whichever half is missing and checks the half that
-    was supplied. Otherwise the per-field error names the missing half, a more specific complaint
-    than one combined message would be.
+    artifact and lightning-table calls, #319, so supplying them there is legitimate), then a
+    complete provider and region pair (both trusted, no requests), then, if `can_infer`, inference
+    from the database's Kafka cluster via CMK (#310), which fills in whichever half is missing and
+    checks the half that was supplied. Otherwise the per-field error names the missing half, a more
+    specific complaint than one combined message would be.
 
     Returns:
         The endpoint to use (an explicit one is returned as given, trailing slash and all;

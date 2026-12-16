@@ -15,20 +15,19 @@ surface, so `connection` imports `tableflow` and never the reverse.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import ClassVar
 
-from .context import BACKGROUND, Context
+from .context import BACKGROUND
 from .exceptions import (
     InterfaceError,
     OperationalError,
     TableflowTopicAlreadyExistsError,
     TableflowTopicNotFoundError,
 )
-from .polling import poll_until
-from .service_client import Requester, StatusExceptions
+from .topic_lifecycle import TopicLifecycleApi
 from .types import StrAnyDict
 from .utils import ExtensibleEnum
 
@@ -596,30 +595,38 @@ def optional_int_from_str(s: str | None) -> int | None:
         raise OperationalError(f"Error parsing int value {s!r}: {e}") from e
 
 
-class TableflowApi:
+class TableflowApi(TopicLifecycleApi[TableflowTopic]):
     """Lifecycle choreography for Tableflow topics against the Tableflow Topic API.
 
     Obtained from `Connection.get_tableflow_api()`. Covers enable / get / update / disable,
-    holding the stateful HTTP + polling work. Blocks by default per the repo's
-    `wait_for_<settled-state>` convention, polling via `poll_until`.
+    holding the stateful HTTP + polling work (in `TopicLifecycleApi`, shared with lightning
+    tables). Blocks by default per the repo's `wait_for_<settled-state>` convention, polling via
+    `poll_until`.
 
     `request` sends to the Tableflow routes, authenticated for Tableflow; `resolve_kafka_cluster_id`
     returns the `lkc-…` id of the Kafka cluster backing the connection's database, called per use.
     """
 
-    _TOPICS_PATH = "/tableflow/v1/tableflow-topics"
-    """Control-plane base path for the Tableflow-topics resource."""
+    TOPICS_PATH = "/tableflow/v1/tableflow-topics"
+    LABEL = "Tableflow"
+    READY_PHASE = TableflowPhase.RUNNING
+    FAILED_PHASE = TableflowPhase.FAILED
+    NOT_FOUND_ERROR = TableflowTopicNotFoundError
+    ALREADY_EXISTS_ERROR = TableflowTopicAlreadyExistsError
 
-    def __init__(
-        self,
-        request: Requester,
-        *,
-        environment_id: str,
-        resolve_kafka_cluster_id: Callable[[], str],
-    ) -> None:
-        self._request = request
-        self._environment_id = environment_id
-        self._resolve_kafka_cluster_id = resolve_kafka_cluster_id
+    def _parse_topic(self, data: StrAnyDict) -> TableflowTopic:
+        return TableflowTopic.from_response(data)
+
+    @staticmethod
+    def _name_of(topic: TableflowTopic) -> str:
+        return topic.spec.display_name
+
+    @staticmethod
+    def _failure_detail(topic: TableflowTopic) -> str:
+        failing = "; ".join(
+            f"{f.format.value}: {f.error_message}" for f in topic.status.failing_table_formats
+        )
+        return f"{topic.status.error_message or ''} {failing}"
 
     def enable(
         self,
@@ -664,33 +671,15 @@ class TableflowApi:
         # Validate the formats argument before any network work, so a bad argument fails fast
         # rather than after the (possibly CMK-resolving) cluster-id lookup.
         wire_formats = normalize_table_formats(table_formats)
-        kafka_cluster_id = self._resolve_kafka_cluster_id()
         payload = build_create_payload(
             table_name=table_name,
             table_formats=wire_formats,
             storage=storage,
             config=config,
             environment_id=self._environment_id,
-            kafka_cluster_id=kafka_cluster_id,
+            kafka_cluster_id=self._resolve_kafka_cluster_id(),
         )
-        logger.info(f"Enabling Tableflow for table '{table_name}'")
-        response = self._request(
-            self._TOPICS_PATH,
-            method="POST",
-            json=payload,
-            status_exceptions={
-                409: lambda _response: TableflowTopicAlreadyExistsError(
-                    f"Tableflow is already enabled for table '{table_name}'",
-                    table_name=table_name,
-                )
-            },
-            error_prefix="Error enabling Tableflow",
-        )
-
-        topic = TableflowTopic.from_response(response.json())
-        if wait_for_running:
-            return self._wait_for_running(topic, timeout)
-        return topic
+        return self._create_topic(table_name, payload, wait=wait_for_running, timeout=timeout)
 
     def get(self, table_name: str) -> TableflowTopic:
         """Read the current Tableflow state for a table's topic (phase and the rest of status).
@@ -711,18 +700,6 @@ class TableflowApi:
             OperationalError: On other API errors.
         """
         return self._get_topic(table_name, BACKGROUND)
-
-    def _get_topic(self, table_name: str, ctx: Context) -> TableflowTopic:
-        """`get`, bounded by `ctx`: the `Context` of the wait it is part of, or
-        `BACKGROUND`."""
-        response = self._request(
-            f"{self._TOPICS_PATH}/{table_name}",
-            params=self._tableflow_topic_params(),
-            status_exceptions=self._not_found(table_name),
-            error_prefix="Error reading Tableflow topic",
-            ctx=ctx,
-        )
-        return TableflowTopic.from_response(response.json())
 
     def update(
         self,
@@ -783,19 +760,7 @@ class TableflowApi:
             environment_id=self._environment_id,
             kafka_cluster_id=self._resolve_kafka_cluster_id(),
         )
-        logger.info(f"Updating Tableflow for table '{table_name}'")
-        response = self._request(
-            f"{self._TOPICS_PATH}/{table_name}",
-            method="PATCH",
-            json=payload,
-            status_exceptions=self._not_found(table_name),
-            error_prefix="Error updating Tableflow topic",
-        )
-
-        topic = TableflowTopic.from_response(response.json())
-        if wait_for_running:
-            return self._wait_for_running(topic, timeout)
-        return topic
+        return self._update_topic(table_name, payload, wait=wait_for_running, timeout=timeout)
 
     def disable(
         self,
@@ -824,93 +789,4 @@ class TableflowApi:
             TableflowTopicNotFoundError: If Tableflow was not enabled for the topic (HTTP 404).
             OperationalError: On other API errors, or on wait timeout.
         """
-        logger.info(f"Disabling Tableflow for table '{table_name}'")
-        self._request(
-            f"{self._TOPICS_PATH}/{table_name}",
-            method="DELETE",
-            params=self._tableflow_topic_params(),
-            status_exceptions=self._not_found(table_name),
-            error_prefix="Error disabling Tableflow",
-        )
-
-        if wait_for_removal:
-            self._wait_for_removal(table_name, timeout)
-
-    def _tableflow_topic_params(self) -> dict[str, str]:
-        """The environment + cluster query params the per-topic GET/DELETE routes require."""
-        return {
-            Fields.ENVIRONMENT: self._environment_id,
-            f"spec.{Fields.KAFKA_CLUSTER}": self._resolve_kafka_cluster_id(),
-        }
-
-    def _wait_for_running(self, topic: TableflowTopic, timeout: float) -> TableflowTopic:
-        """Poll until the topic reaches RUNNING, refreshing via `get`.
-
-        Raises:
-            OperationalError: If the topic transitions to FAILED (surfacing the error message and
-                failing formats), or if RUNNING is not reached within timeout.
-        """
-
-        def raise_if_failed(candidate: TableflowTopic) -> None:
-            if candidate.phase is TableflowPhase.FAILED:
-                failing = "; ".join(
-                    f"{f.format.value}: {f.error_message}"
-                    for f in candidate.status.failing_table_formats
-                )
-                detail = candidate.status.error_message or ""
-                raise OperationalError(
-                    f"Tableflow for '{candidate.spec.display_name}' transitioned to FAILED: "
-                    f"{detail} {failing}".strip()
-                )
-
-        raise_if_failed(topic)
-        if topic.phase is TableflowPhase.RUNNING:
-            return topic
-
-        def poll(ctx: Context) -> TableflowTopic | None:
-            nonlocal topic
-            topic = self._get_topic(topic.spec.display_name, ctx)
-            raise_if_failed(topic)
-            return topic if topic.phase is TableflowPhase.RUNNING else None
-
-        return poll_until(
-            poll,
-            timeout=timeout,
-            immediate=False,
-            on_timeout=lambda: OperationalError(
-                f"Tableflow for '{topic.spec.display_name}' did not reach RUNNING within "
-                f"{timeout} seconds"
-            ),
-        )
-
-    def _wait_for_removal(self, table_name: str, timeout: float) -> None:
-        """Poll `get` until it 404s, confirming the topic is gone.
-
-        Raises:
-            OperationalError: If the topic is not removed within timeout.
-        """
-
-        def is_removed(ctx: Context) -> bool | None:
-            try:
-                self._get_topic(table_name, ctx)
-            except TableflowTopicNotFoundError:
-                return True
-            return None
-
-        poll_until(
-            is_removed,
-            timeout=timeout,
-            on_timeout=lambda: OperationalError(
-                f"Tableflow for '{table_name}' was not removed within {timeout} seconds"
-            ),
-        )
-
-    @staticmethod
-    def _not_found(table_name: str) -> StatusExceptions:
-        """The 404 -> `TableflowTopicNotFoundError` mapping shared by the calls that address an
-        existing topic."""
-        return {
-            404: lambda _response: TableflowTopicNotFoundError(
-                f"Tableflow is not enabled for table '{table_name}'", table_name=table_name
-            )
-        }
+        self._delete_topic(table_name, wait_for_removal=wait_for_removal, timeout=timeout)

@@ -17,10 +17,10 @@ from confluent_sql import (
     Timeouts,
     connect,
 )
-from confluent_sql.artifacts import ArtifactScope
 from confluent_sql.connection import Connection
 from confluent_sql.credentials import ControlPlaneSurface
 from confluent_sql.service_client import apply_status_policy
+from confluent_sql.transport import CloudScope
 
 ENV = "env-abc123"
 DB = "my_cluster"
@@ -130,7 +130,7 @@ class TestInference:
 
     def test_artifact_scope_uses_inferred_values(self, cmk: FakeCmk) -> None:
         api = _connect().get_artifacts_api()
-        assert api._artifact_scope() == ArtifactScope("AWS", "us-east-2")
+        assert api._scope() == CloudScope("AWS", "us-east-2")
 
     def test_seeded_cluster_id_uses_get_by_id_and_needs_no_database(self, cmk: FakeCmk) -> None:
         conn = _connect(database="", database_kafka_cluster_id="lkc-1")
@@ -228,7 +228,7 @@ class TestPrecedence:
             cloud_provider="gcp",
             cloud_region="eu-west-1",
         )
-        assert conn.get_artifacts_api()._artifact_scope() == ArtifactScope("GCP", "eu-west-1")
+        assert conn.get_artifacts_api()._scope() == CloudScope("GCP", "eu-west-1")
         assert cmk.calls == []
 
 
