@@ -25,6 +25,7 @@ from .connectors import (
     ConnectorStatus,
     TaskStatus,
 )
+from .credentials import AuthMethod, KeyPair, KeyScope
 from .cursor import Cursor, ResultRow, is_append_only
 from .exceptions import (
     AmbiguousClusterError,
@@ -102,6 +103,9 @@ __all__ = [
     "DEFAULT_TIMEOUTS",
     "Timeouts",
     "Connection",
+    "AuthMethod",
+    "KeyPair",
+    "KeyScope",
     "Cursor",
     "ExecutionMode",
     "Op",

@@ -7,8 +7,8 @@ can no longer be refreshed. `ConnectionCredentials` resolves that once and answe
 questions, so `Connection` holds one collaborator instead of the half-dozen attributes that used to
 encode them.
 
-The module-level `_resolve_*` helpers are the pure, network-free validation of the
-credential-bearing `connect()` parameters.
+`AuthMethod` is the pure, network-free intake value: it carries the credential-bearing `connect()`
+parameters and validates them all on construction.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Literal
 
 import httpx
@@ -30,22 +31,11 @@ from .exceptions import (
     ReauthenticationRequired,
 )
 from .oauth.config import PROD, CCloudOAuthConfig
+from .oauth.holder import ProviderFactory
 from .oauth.holder import reauthenticate as oauth_reauthenticate
-from .oauth.provider import OAuthMetrics, OAuthProvider
+from .oauth.provider import CCloudOAuth, OAuthMetrics, OAuthProvider
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class ByoidcParams:
-    """The BYOIDC pair of `connect()` parameters, as supplied (empty strings count as absent)."""
-
-    external_access_token: str | None = None
-    identity_pool_id: str | None = None
-
-    @property
-    def any_supplied(self) -> bool:
-        return bool(self.external_access_token or self.identity_pool_id)
 
 
 class KeyScope(Enum):
@@ -102,56 +92,163 @@ class KeyPair:
 
 
 @dataclass(frozen=True)
-class ApiKeyParams:
-    """Every API key pair `connect()` accepts, as supplied (empty strings count as absent).
+class AuthMethod:
+    """Everything the caller said about how to authenticate, validated on construction.
 
-    Holds no validation at construction; the pair rules live in `pair_for` and `flink_pair`. A new
-    key pair is a new `KeyScope` member, not a new field here.
+    Pure and network-free: every credential rule is checked in `__post_init__`, so an invalid
+    combination raises before any network or browser activity, and a constructed `AuthMethod` is
+    known-good. Holds no `httpx.Auth` -- `ConnectionCredentials` builds those from it. Empty
+    strings count as absent everywhere.
+
+    `connect()` builds one from its flat keywords; direct `Connection()` callers use the `api_key`,
+    `byoidc` and `oauth` constructors.
+    A new key pair is a new `KeyScope` member, not a new field here.
     """
 
-    pairs: Mapping[KeyScope, KeyPair] = field(default_factory=dict)
+    mode: Literal["api_key", "oauth"] = "api_key"
+    """`"api_key"` covers API-key and BYOIDC authentication; `"oauth"` is the interactive login."""
+    keys: Mapping[KeyScope, KeyPair] = field(default_factory=dict)
+    """The API key pairs supplied, by scope. Copied into a read-only mapping on construction."""
+    external_access_token: str | None = field(default=None, repr=False)
+    """BYOIDC bearer token. Supplied together with `identity_pool_id`."""
+    identity_pool_id: str | None = None
+    oauth_config: CCloudOAuthConfig | None = None
+    """Only meaningful under `mode="oauth"`; the environment to log in against (default `PROD`)."""
+    oauth_provider_factory: ProviderFactory = CCloudOAuth
+    """Internal testing hook for `mode="oauth"`."""
+    reauth: Literal["auto", "raise"] = "auto"
 
+    # --- Constructors: one per way of authenticating; all validate like the plain constructor.
     @classmethod
-    def from_flat(
-        cls,
-        *,
-        global_api_key: str | None = None,
-        global_api_secret: str | None = None,
-        flink_api_key: str | None = None,
-        flink_api_secret: str | None = None,
-        tableflow_api_key: str | None = None,
-        tableflow_api_secret: str | None = None,
-        connect_api_key: str | None = None,
-        connect_api_secret: str | None = None,
-        cloud_api_key: str | None = None,
-        cloud_api_secret: str | None = None,
-    ) -> ApiKeyParams:
-        """Build from `connect()`'s flat kwargs. Temporary: goes away with `AuthParams`."""
+    def api_key(cls, pairs: Mapping[KeyScope, KeyPair | tuple[str, str]]) -> AuthMethod:
+        """API-key authentication. `pairs` maps each supplied scope to a `KeyPair` or a plain
+        `(key, secret)` tuple, e.g. `AuthMethod.api_key({KeyScope.GLOBAL: (key, secret)})`."""
         return cls(
-            {
-                KeyScope.GLOBAL: KeyPair(global_api_key, global_api_secret),
-                KeyScope.FLINK: KeyPair(flink_api_key, flink_api_secret),
-                KeyScope.TABLEFLOW: KeyPair(tableflow_api_key, tableflow_api_secret),
-                KeyScope.CONNECT: KeyPair(connect_api_key, connect_api_secret),
-                KeyScope.CLOUD: KeyPair(cloud_api_key, cloud_api_secret),
+            keys={
+                scope: KeyPair(*pair) if isinstance(pair, tuple) else pair
+                for scope, pair in pairs.items()
             }
         )
 
-    def _pair(self, scope: KeyScope) -> KeyPair:
-        return self.pairs.get(scope, KeyPair())
+    @classmethod
+    def byoidc(cls, external_access_token: str, identity_pool_id: str) -> AuthMethod:
+        """BYOIDC bearer-token authentication (Flink data plane only)."""
+        return cls(external_access_token=external_access_token, identity_pool_id=identity_pool_id)
+
+    @classmethod
+    def oauth(
+        cls,
+        *,
+        oauth_config: CCloudOAuthConfig | None = None,
+        oauth_provider_factory: ProviderFactory = CCloudOAuth,
+        reauth: Literal["auto", "raise"] = "auto",
+    ) -> AuthMethod:
+        """Interactive OAuth login. The arguments are not public API; see `connect()`."""
+        return cls(
+            mode="oauth",
+            oauth_config=oauth_config,
+            oauth_provider_factory=oauth_provider_factory,
+            reauth=reauth,
+        )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "keys", MappingProxyType(dict(self.keys)))
+        self._validate()
+
+    # --- Validation
+    def _validate(self) -> None:
+        """Every credential rule, in the order the errors have always been reported.
+
+        Raises:
+            InterfaceError: On any malformed or conflicting credential parameters: `reauth` or
+                `mode` naming no known value; `oauth_config` or a non-default `reauth` outside
+                oauth mode; oauth combined with the BYOIDC pair or any API key; half of the BYOIDC
+                pair; BYOIDC combined with any API key; a half-supplied key pair; or neither a
+                global nor a Flink pair in API-key mode.
+        """
+        if self.reauth not in ("auto", "raise"):
+            raise InterfaceError(f"reauth must be 'auto' or 'raise', got {self.reauth!r}")
+        if self.mode not in ("api_key", "oauth"):
+            raise InterfaceError(f"auth must be 'api_key' or 'oauth', got {self.mode!r}")
+
+        if self.mode != "oauth":
+            if self.oauth_config is not None:
+                raise InterfaceError("oauth_config may only be supplied when auth='oauth'")
+            if self.reauth != "auto":
+                raise InterfaceError("reauth may only be supplied when auth='oauth'")
+
+        if self.is_oauth:
+            # Interactive OAuth supplies its own credentials for every surface.
+            if self._byoidc_supplied:
+                raise InterfaceError(
+                    "auth='oauth' cannot be combined with external_access_token/identity_pool_id; "
+                    "interactive OAuth and BYOIDC bearer-token auth are mutually exclusive."
+                )
+            if self._any_key_supplied:
+                raise InterfaceError(
+                    "auth='oauth' cannot be combined with API key credentials "
+                    f"({_API_KEY_SCOPE_LIST}); interactive OAuth and API-key auth are "
+                    "mutually exclusive."
+                )
+            return
+
+        if bool(self.external_access_token) != bool(self.identity_pool_id):
+            raise InterfaceError(
+                "external_access_token and identity_pool_id must be provided together"
+            )
+        if self.is_byoidc:
+            if self._any_key_supplied:
+                raise InterfaceError(
+                    "external_access_token cannot be combined with API key credentials "
+                    f"({_API_KEY_SCOPE_LIST}); BYOIDC bearer-token auth and API-key auth "
+                    "are mutually exclusive."
+                )
+            return  # Every key is empty, so the control plane will fail closed.
+
+        # API-key mode: the data plane needs a pair, and every dedicated pair must be well formed
+        # (unless a complete global pair makes a stray one harmless). Results are discarded.
+        self.flink_pair()
+        for surface in ControlPlaneSurface:
+            self.pair_for(surface.value.dedicated)
+
+    # --- Mode
+    @property
+    def is_oauth(self) -> bool:
+        return self.mode == "oauth"
 
     @property
-    def any_supplied(self) -> bool:
+    def is_byoidc(self) -> bool:
+        """True for a BYOIDC bearer token (Flink data plane only; the control plane fails
+        closed). Validation guarantees the identity pool came with it."""
+        return not self.is_oauth and bool(self.external_access_token)
+
+    @property
+    def oauth_login_config(self) -> CCloudOAuthConfig | None:
+        """The environment to log in against under oauth (`oauth_config` if given, else `PROD`);
+        None in every other mode."""
+        if not self.is_oauth:
+            return None
+        return self.oauth_config if self.oauth_config is not None else PROD
+
+    @property
+    def has_global_reach(self) -> bool:
+        """True under oauth or with a complete global pair: the credential can list organizations
+        and query CMK. (A half-supplied global pair never gets here; it raised at construction.)"""
+        return self.is_oauth or self.global_pair is not None
+
+    # --- Key pairs
+    @property
+    def _byoidc_supplied(self) -> bool:
+        return bool(self.external_access_token or self.identity_pool_id)
+
+    def _pair(self, scope: KeyScope) -> KeyPair:
+        return self.keys.get(scope, KeyPair())
+
+    @property
+    def _any_key_supplied(self) -> bool:
         """True if any key or secret is non-empty -- what makes API-key credentials mutually
         exclusive with BYOIDC and oauth."""
-        return any(pair.any_supplied for pair in self.pairs.values())
-
-    @property
-    def has_global_material(self) -> bool:
-        """True if either half of the global pair is non-empty, even a half-supplied pair. The
-        distinction from `global_pair` matters: a half-supplied pair is a credential mistake to be
-        reported as such, not a reason to mis-diagnose some other omission."""
-        return self._pair(KeyScope.GLOBAL).any_supplied
+        return any(pair.any_supplied for pair in self.keys.values())
 
     @property
     def global_pair(self) -> tuple[str, str] | None:
@@ -210,45 +307,21 @@ class ApiKeyParams:
         )
 
 
-def _resolve_flink_auth(byoidc: ByoidcParams, keys: ApiKeyParams) -> tuple[httpx.Auth, bool]:
-    """Select the Flink data-plane auth, and report whether the connection is in BYOIDC mode.
-
-    An external_access_token/identity_pool_id pair selects BYOIDC mode -- the driver stamps a
-    customer-minted external token on Flink requests instead of using HTTP Basic auth. BYOIDC and
-    API-key auth are mutually exclusive, and (like the key/secret pairs) the two BYOIDC parameters
-    must be supplied together. In API-key mode the (key, secret) selection is delegated to
-    ApiKeyParams.flink_pair.
-
-    Empty strings count as absent, matching the rest of connect()'s parameter handling.
-
-    Returns:
-        (auth, byoidc): the httpx.Auth for the Flink client, and True iff BYOIDC mode.
-
-    Raises:
-        InterfaceError: If only one of the BYOIDC pair is supplied, or if an external_access_token
-            is combined with any API-key parameter.
-    """
-    token, pool = byoidc.external_access_token or "", byoidc.identity_pool_id or ""
-
-    if bool(token) != bool(pool):
-        raise InterfaceError("external_access_token and identity_pool_id must be provided together")
-
-    if token:
-        if keys.any_supplied:
-            raise InterfaceError(
-                "external_access_token cannot be combined with API key credentials "
-                f"({_API_KEY_SCOPE_LIST}); BYOIDC bearer-token auth and API-key auth "
-                "are mutually exclusive."
-            )
-        return FlinkBearerAuth(bearer_token=token, identity_pool_id=pool), True
-
-    auth_key, auth_secret = keys.flink_pair()
-    if keys.flink_pair_shadowed():
+def _flink_auth_for(params: AuthMethod) -> httpx.Auth:
+    """Build the Flink data-plane auth for a non-oauth `AuthMethod`: a BYOIDC bearer token, or HTTP
+    Basic over `flink_pair()`. Issues the "flink pair ignored" warning, once per call."""
+    if params.is_byoidc:
+        return FlinkBearerAuth(
+            bearer_token=params.external_access_token or "",
+            identity_pool_id=params.identity_pool_id or "",
+        )
+    auth_key, auth_secret = params.flink_pair()
+    if params.flink_pair_shadowed():
         logger.warning(
             "Both global and Flink API credentials provided; using the global credentials "
             "and ignoring flink_api_key/flink_api_secret."
         )
-    return httpx.BasicAuth(username=auth_key, password=auth_secret), False
+    return httpx.BasicAuth(username=auth_key, password=auth_secret)
 
 
 def _basic_auth(pair: tuple[str, str] | None) -> httpx.BasicAuth | None:
@@ -290,59 +363,6 @@ class ControlPlaneSurface(Enum):
     """Never logs response bodies: the presign response carries a live upload URL."""
     CMK = _SurfaceSpec("Kafka cluster lookups", True, None)
     ORGANIZATION = _SurfaceSpec("Organization lookups", True, None)
-
-
-def resolve_oauth_config(
-    auth: str,
-    *,
-    oauth_config: CCloudOAuthConfig | None,
-    reauth: str,
-    byoidc: ByoidcParams,
-    keys: ApiKeyParams,
-) -> CCloudOAuthConfig | None:
-    """Validate the `auth=`/`reauth=` mode selection and return the environment to log in against.
-
-    Pure and network-free, mirroring `_resolve_flink_auth`'s role for the older two modes --
-    called before any network or browser activity so a bad parameter combination fails fast,
-    never after a browser has already been popped for the login.
-
-    Returns:
-        The `CCloudOAuthConfig` to log in against (`oauth_config` if supplied, else `PROD`) when
-        `auth == "oauth"`; `None` for `auth == "api_key"` (BYOIDC/API-key mode, resolved
-        separately by `_resolve_flink_auth`).
-
-    Raises:
-        InterfaceError: If `auth` names neither mode; if `oauth_config` is supplied while
-            `auth != "oauth"`; if `auth == "oauth"` is combined with the BYOIDC pair or any
-            API-key parameter -- interactive OAuth supplies its own credentials for every surface;
-            if `reauth` names neither `"auto"` nor `"raise"`; or if a non-default `reauth` is
-            supplied while `auth != "oauth"` (there is no wall to hit outside interactive OAuth).
-    """
-    if reauth not in ("auto", "raise"):
-        raise InterfaceError(f"reauth must be 'auto' or 'raise', got {reauth!r}")
-
-    if auth not in ("api_key", "oauth"):
-        raise InterfaceError(f"auth must be 'api_key' or 'oauth', got {auth!r}")
-
-    if auth != "oauth":
-        if oauth_config is not None:
-            raise InterfaceError("oauth_config may only be supplied when auth='oauth'")
-        if reauth != "auto":
-            raise InterfaceError("reauth may only be supplied when auth='oauth'")
-        return None
-
-    if byoidc.any_supplied:
-        raise InterfaceError(
-            "auth='oauth' cannot be combined with external_access_token/identity_pool_id; "
-            "interactive OAuth and BYOIDC bearer-token auth are mutually exclusive."
-        )
-    if keys.any_supplied:
-        raise InterfaceError(
-            "auth='oauth' cannot be combined with API key credentials "
-            f"({_API_KEY_SCOPE_LIST}); interactive OAuth and API-key auth are "
-            "mutually exclusive."
-        )
-    return oauth_config if oauth_config is not None else PROD
 
 
 class ConnectionCredentials:
@@ -398,21 +418,23 @@ class ConnectionCredentials:
         return self._oauth_provider.metrics if self._oauth_provider is not None else None
 
     # --- Configuration
-    def configure_api_key_mode(self, *, byoidc: ByoidcParams, keys: ApiKeyParams) -> None:
+    def configure_api_key_mode(self, params: AuthMethod) -> None:
         """Resolve the non-oauth modes: BYOIDC if the token pair is given, else API key.
 
-        `_resolve_flink_auth` validates the BYOIDC pair and its mutual exclusion with every API-key
-        parameter *before* `pair_for` runs, so BYOIDC mode never reaches (and
-        never trips) the "either global or flink" API-key check. In BYOIDC mode every key
-        parameter is empty by construction, so the control-plane resolvers below return None and
-        the control plane fails closed -- see `for_surface`'s `_byoidc` branch.
+        `params` was fully validated on construction, so this only builds the `httpx.Auth`
+        objects. In BYOIDC mode every key is empty, so every surface resolves to None and the
+        control plane fails closed -- see `for_surface`'s `_byoidc` branch.
 
         Raises:
-            InterfaceError: On any malformed or conflicting credential parameters.
+            InternalError: If `params` selects oauth, which is configured by
+                `adopt_oauth_provider` instead.
         """
-        self._flink_auth, self._byoidc = _resolve_flink_auth(byoidc, keys)
+        if params.is_oauth:
+            raise InternalError("driver bug: configure_api_key_mode() given oauth AuthMethod")
+        self._flink_auth = _flink_auth_for(params)
+        self._byoidc = params.is_byoidc
         self._surface_auth = {
-            surface: _basic_auth(keys.pair_for(surface.value.dedicated))
+            surface: _basic_auth(params.pair_for(surface.value.dedicated))
             for surface in ControlPlaneSurface
         }
         self._oauth_provider = None

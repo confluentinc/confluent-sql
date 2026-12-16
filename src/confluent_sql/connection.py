@@ -22,11 +22,11 @@ from .connect_options import DEFAULT_TIMEOUTS, Timeouts
 from .connectors import ConnectorApi
 from .context import BACKGROUND, Context
 from .credentials import (
-    ApiKeyParams,
-    ByoidcParams,
+    AuthMethod,
     ConnectionCredentials,
     ControlPlaneSurface,
-    resolve_oauth_config,
+    KeyPair,
+    KeyScope,
 )
 from .cursor import Cursor, ResultRow
 from .exceptions import (
@@ -261,33 +261,33 @@ def connect(  # noqa: PLR0913
         OperationalError: If connection cannot be established
     """
 
-    # All parameter validation now lives in Connection.__init__() (#213), the single source of
-    # truth: connect() just forwards. Connection is directly constructible without going through
-    # connect(), so centralizing there keeps both entry points validating identically -- including
-    # resolve_oauth_config's oauth-vs-api-key mutual-exclusion checks, which run there before any
-    # interactive login can pop a browser.
+    # connect() is the one adapter from flat keywords to structured intake. Credential validation
+    # lives in AuthMethod, which raises here -- before any network or browser activity, and before
+    # any of Connection.__init__()'s lesser checks. Everything else is validated in
+    # Connection.__init__() (#213), so a direct Connection() caller (who builds their own
+    # AuthMethod) gets identical validation.
+    auth_method = AuthMethod(
+        mode=auth,
+        keys={
+            KeyScope.GLOBAL: KeyPair(global_api_key, global_api_secret),
+            KeyScope.FLINK: KeyPair(flink_api_key, flink_api_secret),
+            KeyScope.TABLEFLOW: KeyPair(tableflow_api_key, tableflow_api_secret),
+            KeyScope.CONNECT: KeyPair(connect_api_key, connect_api_secret),
+            KeyScope.CLOUD: KeyPair(cloud_api_key, cloud_api_secret),
+        },
+        external_access_token=external_access_token,
+        identity_pool_id=identity_pool_id,
+        oauth_config=oauth_config,
+        oauth_provider_factory=oauth_provider_factory,
+        reauth=reauth,
+    )
     return Connection(
         environment_id,
         cloud_provider,
         cloud_region,
         endpoint,
         organization_id,
-        global_api_key=global_api_key,
-        global_api_secret=global_api_secret,
-        flink_api_key=flink_api_key,
-        flink_api_secret=flink_api_secret,
-        tableflow_api_key=tableflow_api_key,
-        tableflow_api_secret=tableflow_api_secret,
-        connect_api_key=connect_api_key,
-        connect_api_secret=connect_api_secret,
-        cloud_api_key=cloud_api_key,
-        cloud_api_secret=cloud_api_secret,
-        external_access_token=external_access_token,
-        identity_pool_id=identity_pool_id,
-        auth=auth,
-        oauth_config=oauth_config,
-        oauth_provider_factory=oauth_provider_factory,
-        reauth=reauth,
+        auth=auth_method,
         compute_pool_id=compute_pool_id,
         database=database,
         database_kafka_cluster_id=database_kafka_cluster_id,
@@ -417,22 +417,7 @@ class Connection:
         endpoint: str | None,
         organization_id: str = "",
         *,
-        global_api_key: str | None = None,
-        global_api_secret: str | None = None,
-        flink_api_key: str | None = None,
-        flink_api_secret: str | None = None,
-        tableflow_api_key: str | None = None,
-        tableflow_api_secret: str | None = None,
-        connect_api_key: str | None = None,
-        connect_api_secret: str | None = None,
-        cloud_api_key: str | None = None,
-        cloud_api_secret: str | None = None,
-        external_access_token: str | None = None,
-        identity_pool_id: str | None = None,
-        auth: Literal["api_key", "oauth"] = "api_key",
-        oauth_config: CCloudOAuthConfig | None = None,
-        oauth_provider_factory: ProviderFactory = CCloudOAuth,
-        reauth: Literal["auto", "raise"] = "auto",
+        auth: AuthMethod,
         compute_pool_id: str | None = None,
         database: str | None = None,
         database_kafka_cluster_id: str | None = None,
@@ -446,42 +431,12 @@ class Connection:
         Initialize a new connection to a Confluent SQL service.
 
         Args:
-            global_api_key: A "Global" Confluent Cloud API key, usable against every route this
-                driver touches. Preferred over flink_api_key when both are supplied. Under the
-                default `auth="api_key"` mode, either this pair or the flink_api_key pair must be
-                provided; under `auth="oauth"` no API key is supplied (see `auth`).
-            global_api_secret: Secret paired with global_api_key. Must be supplied together with it.
-            flink_api_key: Flink region API key, usable only against Flink routes. Used when no
-                global key is supplied. Under the default `auth="api_key"` mode, either this pair
-                or the global_api_key pair must be provided; under `auth="oauth"` no API key is
-                supplied (see `auth`).
-            flink_api_secret: Secret paired with flink_api_key. Must be supplied together with it.
-            tableflow_api_key: API key for the Tableflow control-plane routes. Only consulted
-                when no global key is supplied. Must be supplied together with tableflow_api_secret.
-            tableflow_api_secret: Secret paired with tableflow_api_key.
-            connect_api_key: API key for the Connect control-plane routes. Only consulted when no
-                global key is supplied. Must be supplied together with connect_api_secret.
-            connect_api_secret: Secret paired with connect_api_key.
-            cloud_api_key: A "Cloud resource management" API key for the Artifact routes. Only
-                consulted when no global key is supplied. Must be supplied together with
-                cloud_api_secret.
-            cloud_api_secret: Secret paired with cloud_api_key.
-            external_access_token: A BYOIDC bearer token (external OAuth/OIDC token) stamped on
-                every Flink request as `Authorization: Bearer <token>`. Selects BYOIDC mode; must
-                be supplied with identity_pool_id and is mutually exclusive with every API-key
-                parameter. Reaches the Flink data plane only -- control-plane surfaces (Tableflow,
-                Connect, CMK) fail closed. Used verbatim with no refresh; an expired token kills
-                the connection (reconnect with a fresh one).
-            identity_pool_id: Identity-pool id scoping external_access_token, stamped as the
-                `Confluent-Identity-Pool-Id` header. Must be supplied with external_access_token.
-            auth: Selects the authentication mode -- see `connect()`'s docstring for the full
-                description. `"oauth"` is mutually exclusive with every API-key parameter and
-                with the BYOIDC pair.
-            oauth_config: Not a public API (Confluent-internal use); only valid with
-                `auth="oauth"`. See `connect()`.
-            oauth_provider_factory: Internal testing hook for `auth="oauth"`. See `connect()`.
-            reauth: How to recover an `auth="oauth"` session that can no longer be refreshed.
-                See `connect()`.
+            auth: How to authenticate, as one validated `AuthMethod` (API keys, a BYOIDC
+                bearer token, or the interactive OAuth login, plus the oauth `reauth` policy).
+                Required: an empty `AuthMethod()` is itself invalid. `connect()` builds one from
+                its flat keyword arguments, which document each field. Every credential rule is
+                checked when the `AuthMethod` is constructed, so any credential error is raised
+                before this constructor is reached.
             environment_id: Environment ID
             cloud_provider: Cloud provider (required if endpoint is not provided, unless both it
                 and cloud_region are omitted and inferable from `database` via CMK under a global
@@ -539,26 +494,9 @@ class Connection:
                            when its caller passes none).
         """
 
-        # Validate api key vs oauth first, so that we can raise errors about auth misconfiguration
-        # as simply and early as possible before we might complain about lesser issues.
-        # The credential-bearing parameters travel as two values from here on, not twelve keywords.
-        byoidc = ByoidcParams(external_access_token, identity_pool_id)
-        keys = ApiKeyParams.from_flat(
-            global_api_key=global_api_key,
-            global_api_secret=global_api_secret,
-            flink_api_key=flink_api_key,
-            flink_api_secret=flink_api_secret,
-            tableflow_api_key=tableflow_api_key,
-            tableflow_api_secret=tableflow_api_secret,
-            connect_api_key=connect_api_key,
-            connect_api_secret=connect_api_secret,
-            cloud_api_key=cloud_api_key,
-            cloud_api_secret=cloud_api_secret,
-        )
-        oauth_cfg = resolve_oauth_config(
-            auth, oauth_config=oauth_config, reauth=reauth, byoidc=byoidc, keys=keys
-        )
-        self._credentials = ConnectionCredentials(reauth)
+        # Credential errors were already raised when `auth` was built, so they always
+        # precede the lesser checks below.
+        self._credentials = ConnectionCredentials(auth.reauth)
 
         # Validated here (not only in connect()) so direct Connection() construction fails fast
         # too (#213): an empty environment_id interpolates into request paths and would otherwise
@@ -567,19 +505,11 @@ class Connection:
             raise InterfaceError("Environment ID is required")
         self.environment_id = environment_id
 
-        # Validated here (the single source of truth since #213; connect() no longer duplicates
-        # it). Without this gate an empty organization_id with no global key would be silently
-        # accepted -- the organization_id property used to fall back to "" when it had no global
-        # key to infer from -- and only surface later as a malformed request path / confusing 404
-        # (organization_id is interpolated into the Flink base URL). Any global key material (even
-        # a half-supplied pair) defers this gate to the more specific "must be provided together"
-        # credential error ConnectionCredentials.configure_api_key_mode raises below, otherwise a
-        # half-supplied pair plus an omitted organization_id would be misdiagnosed as a missing org
-        # id instead of the actual credential mistake (#144 review). auth="oauth" is exempt for a
-        # different reason: it has its own reach to discover organization_id (the interactive
-        # login's session), so the omission is never an error for that mode.
-        global_key_provided = keys.has_global_material
-        if not organization_id and not global_key_provided and auth != "oauth":
+        # Validated here (the single source of truth since #213). Without this gate an empty
+        # organization_id with no way to discover it would be silently accepted and only surface
+        # later as a malformed request path / confusing 404 (organization_id is interpolated into
+        # the Flink base URL). A global key or an oauth login can discover it; nothing else can.
+        if not organization_id and not auth.has_global_reach:
             raise InterfaceError("Organization ID is required")
         # Fold a falsy pool ("" or None) into None so the attribute honestly reports the
         # absence of a default pool rather than carrying an unusable empty string.
@@ -621,19 +551,16 @@ class Connection:
             endpoint=endpoint,
             cloud_provider=cloud_provider,
             cloud_region=cloud_region,
-            can_infer=bool(
-                (database or database_kafka_cluster_id)
-                and (oauth_cfg is not None or global_key_provided)
-            ),
+            can_infer=bool((database or database_kafka_cluster_id) and auth.has_global_reach),
         )
         infer_cloud = flink_endpoint is None
         if flink_endpoint is not None:
             self._transport.set_flink_endpoint(flink_endpoint)
 
-        if oauth_cfg is not None:
-            self._init_oauth(oauth_cfg, organization_id, oauth_provider_factory)
+        if auth.is_oauth:
+            self._init_oauth(auth, organization_id)
         else:
-            self._credentials.configure_api_key_mode(byoidc=byoidc, keys=keys)
+            self._credentials.configure_api_key_mode(auth)
         self._connector_api = None
         self._tableflow_api = None
         self._statements_api = None
@@ -1893,16 +1820,15 @@ class Connection:
 
     def _init_oauth(
         self,
-        oauth_cfg: CCloudOAuthConfig,
+        auth: AuthMethod,
         organization_id: str,
-        provider_factory: ProviderFactory,
     ) -> None:
         """The `auth="oauth"` half of `__init__`: log in (or join or reuse the process's login),
         wire the provider in as this connection's credentials, and settle `organization_id`.
 
         May block for minutes on a real browser login -- or return immediately, joining one already
         in flight, or reusing an already-established one. Every cheap validation in `__init__`
-        (including oauth_cfg's own mutual-exclusion checks) has already run, so a bad parameter
+        (including `AuthMethod`' own mutual-exclusion checks) has already run, so a bad parameter
         combination never pops a browser before failing. `organization_id or None` (not the raw
         parameter) is what the holder sees, so an omitted org -- spelled "" since organization_id
         has no default -- is treated by its one-identity guard as "inherit," never as a conflicting
@@ -1916,13 +1842,16 @@ class Connection:
         process. A named organization needs no check, and a connection that reuses or joins an
         established login inherits its (already accepted) organization.
         """
+        login_config = auth.oauth_login_config
+        if login_config is None:
+            raise InternalError("driver bug: _init_oauth() given non-oauth AuthMethod")
         try:
             provider = acquire(
-                oauth_cfg,
+                login_config,
                 organization_id or None,
                 http_timeout_secs=self.http_timeout_secs,
                 http_user_agent=self._transport.user_agent,
-                provider_factory=provider_factory,
+                provider_factory=auth.oauth_provider_factory,
                 # Get a callback upon successful login to validate/set the organization if
                 # not provided.
                 validate_login=None if organization_id else self._validate_oauth_login,
