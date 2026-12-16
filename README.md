@@ -24,10 +24,11 @@ The driver defaults to [snapshot mode](https://docs.confluent.io/cloud/current/f
   - an **interactive browser login**, with `auth="oauth"` (see [Interactive login](#interactive-browser-login) below), or
   - a **"Global" Confluent Cloud API key** and secret, passed as `global_api_key` / `global_api_secret`, or
   - a **Flink Region API key** and secret, passed as `flink_api_key` / `flink_api_secret`, or
+  - a **"Cloud resource management" API key** and secret, passed as `cloud_api_key` / `cloud_api_secret` alongside a Flink Region key (it reaches Artifacts, Lightning tables, and the organization and Kafka cluster lookups, but not Flink SQL itself), or
   - a **BYOIDC bearer token** minted by your own OAuth/OIDC identity provider, passed as `external_access_token` / `identity_pool_id` (see [BYOIDC bearer-token authentication](#byoidc-bearer-token-authentication) below).
 
-  The interactive browser login is the simplest way to get started, at the cost of one browser sign-in per process. A Global key works against every route this driver touches. A Flink Region key only works against the core Flink SQL routes (the main DB-API functionality), not other features such as Tableflow, Connectors, or Artifacts.
-- **Organization ID** — required with a Flink Region API key or a BYOIDC bearer token, neither of which can discover it. With a Global API key or `auth="oauth"` it can usually be omitted: see [Inferred connection parameters](#inferred-connection-parameters).
+  The interactive browser login is the simplest way to get started, at the cost of one browser sign-in per process. A Global key works against every route this driver touches. A Flink Region key only works against the core Flink SQL routes (the main DB-API functionality), not other features such as Tableflow, Lightning tables, Connectors, or Artifacts.
+- **Organization ID** — required with a Flink Region API key or a BYOIDC bearer token, neither of which can discover it. With a Global API key, a Cloud resource management key or `auth="oauth"` it can usually be omitted: see [Inferred connection parameters](#inferred-connection-parameters).
 
 ### How to Obtain a Flink Region API Key
 
@@ -62,7 +63,7 @@ conn = confluent_sql.connect(
 
 Only `environment_id` and `database` are needed: the organization, the cluster id, and the cloud provider and region are all inferred (see [Inferred connection parameters](#inferred-connection-parameters)).
 
-The browser opens once per process; the login is shared by every connection the process opens. See [examples/interactive_oauth_login.py](examples/interactive_oauth_login.py). The resulting login can reach everything your user account can, so all of the driver's functionality, including Tableflow, Connectors, and Artifacts, is available.
+The browser opens once per process; the login is shared by every connection the process opens. See [examples/interactive_oauth_login.py](examples/interactive_oauth_login.py). The resulting login can reach everything your user account can, so all of the driver's functionality, including Tableflow, Lightning tables, Connectors, and Artifacts, is available.
 
 **Callback port.** To catch the browser's redirect after you sign in, the driver listens on `127.0.0.1:26642` (path `/callback-confluent-sql-docs`) while the login is in progress. This port is fixed by the driver's registered OAuth client and cannot be changed, so it must be free; if something else holds it, `connect()` raises `OAuthLoginError` with reason `PORT_IN_USE`. Only one login can be in progress per machine at a time. If you don't finish signing in within five minutes, it raises `OAuthLoginError` with reason `TIMED_OUT`.
 
@@ -101,14 +102,14 @@ The driver stamps `Authorization: Bearer <external_access_token>` and `Confluent
 
 Things to know:
 
-- **`external_access_token` and `identity_pool_id` are a pair** and are **mutually exclusive** with every API-key parameter (`global_*`, `flink_*`, `tableflow_*`, `connect_*`). Supplying a bearer token alongside any API key is rejected.
-- **Flink data plane only.** Confluent's authorization model does not accept a raw external token on any control-plane route this driver calls. So under BYOIDC the control-plane surfaces — Tableflow (`TableflowApi`), Connectors, and the CMK cluster-id lookup that resolves a `database` name to its `lkc-…` id — fail closed with a clear error. Use an API-key connection for those, and pass `database_kafka_cluster_id` to `connect()` if you need the driver to know the cluster id without the CMK lookup.
+- **`external_access_token` and `identity_pool_id` are a pair** and are **mutually exclusive** with every API-key parameter (`global_*`, `flink_*`, `tableflow_*`, `connect_*`, `cloud_*`). Supplying a bearer token alongside any API key is rejected.
+- **Flink data plane only.** Confluent's authorization model does not accept a raw external token on any control-plane route this driver calls. So under BYOIDC the control-plane surfaces — Tableflow (`TableflowApi`), Lightning tables (`RtceApi`), Connectors, Artifacts, and the CMK cluster-id lookup that resolves a `database` name to its `lkc-…` id — fail closed with a clear error. Use an API-key connection for those, and pass `database_kafka_cluster_id` to `connect()` if you need the driver to know the cluster id without the CMK lookup.
 - **`organization_id` is required** under BYOIDC. Inferring it needs a control-plane call an external token can't make, so it must be supplied explicitly.
 - **No token refresh.** The token is used verbatim on every request. When it expires, requests begin failing (surfaced as `OperationalError`) and the connection is effectively dead — open a fresh connection with a fresh token.
 
 ## Inferred connection parameters
 
-With a credential that can reach the Confluent Cloud control plane -- a **Global API key** (`global_api_key` / `global_api_secret`) or **`auth="oauth"`** -- most of what `connect()` needs can be looked up for you. The only non-credential inputs required are `environment_id` and `database` (the database's display name):
+With a credential that can reach the Confluent Cloud control plane -- a **Global API key** (`global_api_key` / `global_api_secret`), a **Cloud resource management key** (`cloud_api_key` / `cloud_api_secret`, next to a Flink key for the data plane) or **`auth="oauth"`** -- most of what `connect()` needs can be looked up for you. The only non-credential inputs required are `environment_id` and `database` (the database's display name):
 
 ```python
 # Interactive browser login
@@ -123,7 +124,7 @@ conn = confluent_sql.connect(
 | Parameter | Inferred from | When |
 |---|---|---|
 | `organization_id` | The organizations the credential can reach (`GET /org/v2/organizations`; under OAuth, as part of the login) | During `connect()`. Exactly one is used; none raises `OperationalError`; several raise `AmbiguousOrganizationError` (its `.organizations` lists them), so pass `organization_id` to choose. |
-| `cloud_provider`, `cloud_region` | The cloud and region of the Kafka cluster named by `database` (CMK cluster list) | During `connect()`, which then builds the public Flink endpoint from them. Either may be supplied and the other is filled in. Also used to scope Artifacts calls. |
+| `cloud_provider`, `cloud_region` | The cloud and region of the Kafka cluster named by `database` (CMK cluster list) | During `connect()`, which then builds the public Flink endpoint from them. Either may be supplied and the other is filled in. Also used to scope Artifacts and Lightning table calls. |
 | `database_kafka_cluster_id` | The `lkc-…` id of the cluster named by `database` (CMK cluster list) | During `connect()` when cloud and region are being inferred (the same single lookup serves both), otherwise on first use of Tableflow or Connectors. You normally never pass it; see below. |
 
 Because inference happens during `connect()`, an unknown or ambiguous organization or database name fails there, not on the first statement.

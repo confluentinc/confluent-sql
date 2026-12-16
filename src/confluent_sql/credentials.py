@@ -43,7 +43,7 @@ class KeyScope(Enum):
     (`f"{value}_api_key"` / `f"{value}_api_secret"`)."""
 
     GLOBAL = "global"
-    """Reaches every route the driver touches: Flink, Tableflow, Connect, Artifacts, and the
+    """Reaches every route the driver touches: Flink, Tableflow, Connect, Artifacts, RTCE, and the
     CMK / organization lookups."""
     FLINK = "flink"
     """Flink data plane only."""
@@ -52,7 +52,8 @@ class KeyScope(Enum):
     CONNECT = "connect"
     """Connect (connector) routes only."""
     CLOUD = "cloud"
-    """Artifacts routes only."""
+    """A Cloud resource management key: Artifacts, lightning-table (RTCE), and the CMK /
+    organization lookups only."""
 
     @property
     def param_names(self) -> str:
@@ -230,11 +231,11 @@ class AuthMethod:
             return None
         return self.oauth_config if self.oauth_config is not None else PROD
 
-    @property
-    def has_global_reach(self) -> bool:
-        """True under oauth or with a complete global pair: the credential can list organizations
-        and query CMK. (A half-supplied global pair never gets here; it raised at construction.)"""
-        return self.is_oauth or self.global_pair is not None
+    def reaches(self, surface: ControlPlaneSurface) -> bool:
+        """True under oauth, or with a complete pair (global, or the surface's dedicated one) that
+        authenticates `surface` -- e.g. whether organizations can be listed or CMK queried at
+        connect time. (A half-supplied pair never gets here; it raised at construction.)"""
+        return self.is_oauth or self.pair_for(surface.value.dedicated) is not None
 
     # --- Key pairs
     @property
@@ -256,22 +257,22 @@ class AuthMethod:
         pair = self._pair(KeyScope.GLOBAL)
         return (pair.key, pair.secret) if pair.key and pair.secret else None
 
-    def pair_for(self, scope: KeyScope | None) -> tuple[str, str] | None:
+    def pair_for(self, scope: KeyScope) -> tuple[str, str] | None:
         """The (key, secret) a control-plane surface authenticates with.
 
         A complete global pair covers every surface, so it wins -- and short-circuits validation
         of the dedicated pair, so a usable global pair isn't tripped up by an incidental
         half-supplied dedicated one (e.g. one leaked in from the environment). Otherwise the
-        surface's dedicated `scope` pair is used; `scope=None` means the surface takes only the
-        global key. Returns None when nothing usable exists, so the error can be deferred to the
-        first actual use of the surface rather than raised at connect() time.
+        surface's dedicated `scope` pair is used. Returns None when nothing usable exists, so the
+        error can be deferred to the first actual use of the surface rather than raised at
+        connect() time.
 
         Raises:
             InterfaceError: If no complete global pair is supplied and the dedicated pair is
                 half-supplied (key without secret, or vice versa).
         """
         global_pair = self.global_pair
-        if global_pair is not None or scope is None:
+        if global_pair is not None:
             return global_pair
         return self._pair(scope).complete(scope)
 
@@ -337,20 +338,15 @@ class _SurfaceSpec:
     """Names the surface in error messages."""
     plural: bool
     """Whether `subject` takes plural verb agreement ("Connectors are", "Tableflow is")."""
-    dedicated: KeyScope | None
-    """The dedicated key pair that authenticates it when no global key is given; None for routes
-    that take only the global key (or an oauth login), never a dedicated one."""
+    dedicated: KeyScope
+    """The dedicated key pair that authenticates it when no global key is given."""
     log_body: bool = True
     """False for responses carrying secrets."""
 
     @property
-    def global_only(self) -> bool:
-        return self.dedicated is None
-
-    @property
     def key_params(self) -> str:
-        """Parameter names of the pair that authenticates it (global if global-only)."""
-        return (self.dedicated or KeyScope.GLOBAL).param_names
+        """Parameter names of the dedicated pair that authenticates it."""
+        return self.dedicated.param_names
 
 
 class ControlPlaneSurface(Enum):
@@ -361,8 +357,9 @@ class ControlPlaneSurface(Enum):
     CONNECT = _SurfaceSpec("Connectors", True, KeyScope.CONNECT)
     ARTIFACTS = _SurfaceSpec("Artifacts", True, KeyScope.CLOUD, log_body=False)
     """Never logs response bodies: the presign response carries a live upload URL."""
-    CMK = _SurfaceSpec("Kafka cluster lookups", True, None)
-    ORGANIZATION = _SurfaceSpec("Organization lookups", True, None)
+    RTCE = _SurfaceSpec("Lightning tables (RTCE)", True, KeyScope.CLOUD)
+    CMK = _SurfaceSpec("Kafka cluster lookups", True, KeyScope.CLOUD)
+    ORGANIZATION = _SurfaceSpec("Organization lookups", True, KeyScope.CLOUD)
 
 
 class ConnectionCredentials:
@@ -445,7 +442,7 @@ class ConnectionCredentials:
         self._oauth_provider = provider
         self._flink_auth = provider.data_plane_auth
         self._byoidc = False
-        # One control-plane token reaches Tableflow, Connect, Artifact, and CMK alike -- the
+        # One control-plane token reaches Tableflow, Connect, Artifacts, RTCE, and CMK alike -- the
         # capability gain over API-key mode, which needs a separate credential per surface.
         # Safe to share the same httpx.Auth object across every client: it holds no per-client
         # state, only a reference back to the shared, lock-guarded provider.
@@ -463,8 +460,8 @@ class ConnectionCredentials:
         """The credential for one control-plane surface.
 
         A global key covers every surface; without one each takes only its own dedicated key pair
-        (a Tableflow-scoped key isn't valid for artifact routes, and so on). Under oauth mode they
-        all share one control-plane token view.
+        (a Tableflow-scoped key isn't valid for Artifacts or RTCE routes, and so on). Under oauth
+        mode they all share one control-plane token view.
 
         Raises:
             ProgrammingError: If no usable credential exists for the surface; worded for BYOIDC
@@ -477,7 +474,7 @@ class ConnectionCredentials:
         if auth is not None:
             return auth
         spec = surface.value
-        accepted = spec.key_params if spec.global_only else f"global or {spec.key_params}"
+        accepted = f"global or {spec.key_params}"
         if self._byoidc:
             raise ProgrammingError(
                 f"{spec.subject} {'are' if spec.plural else 'is'} not reachable with a BYOIDC "
@@ -485,11 +482,6 @@ class ConnectionCredentials:
                 f"control plane. Use an API-key connection ({accepted}) for {spec.subject}."
             )
         verb = "require" if spec.plural else "requires"
-        if spec.global_only:
-            raise ProgrammingError(
-                f"{spec.subject} {verb} a global API key ({spec.key_params}) or auth='oauth'; "
-                "neither was supplied to connect()."
-            )
         raise ProgrammingError(
             f"{spec.subject} {verb} a global API key or a {spec.key_params} pair; neither was "
             "supplied to connect()."

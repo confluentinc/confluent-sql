@@ -14,12 +14,12 @@ Every HTTP request this driver makes goes through a `ServiceClient`
 - `_transport.controlplane_request` — everything else: Tableflow, the CMK cluster lookup, the
   `/org/v2` organization lookup, Connect, Artifacts. One client and pool, built without
   credentials. Each request names
-  the API it calls as a `ControlPlaneSurface` (`TABLEFLOW`, `CONNECT`, `ARTIFACTS`, `CMK`,
-  `ORGANIZATION`) through `Connection._controlplane_request(surface, url, ...)`, which attaches
+  the API it calls as a `ControlPlaneSurface` (`TABLEFLOW`, `CONNECT`, `ARTIFACTS`, `RTCE`,
+  `CMK`, `ORGANIZATION`) through `Connection._controlplane_request(surface, url, ...)`, which attaches
   that surface's credential (`ConnectionCredentials.for_surface`, in `credentials.py`, which owns the
   credential mode) and applies its logging rule
-  (Artifacts never logs response bodies: the presign response carries a live upload URL). CMK and
-  organization lookups are global-key-only. A new surface is a new enum member, not a new client.
+  (Artifacts never logs response bodies: the presign response carries a live upload URL). Artifacts, RTCE,
+  CMK and organization lookups all take the global key or the one `cloud_api_key` pair (`KeyScope.CLOUD`). A new surface is a new enum member, not a new client.
 
 `ServiceClient.request(url, method="GET", raise_for_status=True, *, log_body=True, **kwargs)` is the
 only way to send a request, and it decides retry from the method, so callers pick the plane (and,
@@ -124,3 +124,25 @@ capture the real function, call it for real, and only then tamper with what it r
 before delegating), so the real route and parsing still run and the test can't pass vacuously.
 This pytest marker isn't so much for actually selecting and running this subset, but rather
 to assist in finding similar technique tests (when being asked to write more)
+
+## Auth-matrix integration tests
+
+A feature that more than one credential flavor can reach (a global key, a dedicated key such as
+`cloud_api_key`, interactive OAuth) is tested as a matrix over the flavor, not as one copy of the
+test per flavor. The test bodies are written once and exercise the feature; only a parametrized,
+module-scoped connection fixture varies, so a flavor that can't reach the route shows up as that one
+param failing (a 401/403 where a 404 or success was expected), and a new flavor is a new param
+rather than new tests. Reference: `tests/integration/test_rtce.py` (`rtce_connection`).
+
+- One fixture, `params=[...]`, one param per flavor; each skips (via `pytest.skip`) unless its own
+  environment is present, so a partially configured machine still runs what it can.
+- The OAuth param carries its marker with `pytest.param("oauth", marks=pytest.mark.oauth)` -- the
+  mixed-module rule from the `oauth` section above -- and takes its gating (`RUN_OAUTH_TESTS`, the
+  shared base args) from `oauth_base_connect_args` / `oauth_organization_args` via
+  `request.getfixturevalue`. Module scope keeps OAuth to one browser login.
+- A key-flavor connection is built from the named variables only, so a `CONFLUENT_GLOBAL_API_KEY` in
+  `.env` can't leak into the dedicated-key flavor and mask the very credential under test.
+- Pair a cheap read-only probe (assert the specific `*NotFoundError`, which a 401/403 can't produce)
+  with one full lifecycle arc.
+
+Run the key flavors with `-m "not oauth"`; the whole matrix needs `RUN_OAUTH_TESTS=1` and `-n0`.

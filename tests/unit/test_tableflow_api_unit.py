@@ -21,9 +21,14 @@ from confluent_sql import (
 from confluent_sql.connection import Connection, connect
 from confluent_sql.credentials import ControlPlaneSurface
 from confluent_sql.exceptions import RequestTimeoutError
-from confluent_sql.service_client import apply_status_policy
 from confluent_sql.tableflow import TableflowApi, TableflowTopic
-from tests.conftest import controlplane_httpx, install_controlplane_httpx
+from tests.conftest import (
+    controlplane_httpx,
+    failing_request,
+    install_controlplane_httpx,
+    ok_response,
+    request_answering,
+)
 
 
 def _connect(**overrides: Any) -> Connection:
@@ -42,45 +47,6 @@ def _connect(**overrides: Any) -> Connection:
     }
     kwargs.update(overrides)
     return connect(**kwargs)
-
-
-def _ok_response(body: dict | None = None, status_code: int = 200) -> Mock:
-    """A success response mock whose raise_for_status() is a no-op and .json() returns body."""
-    response = Mock()
-    response.status_code = status_code
-    response.raise_for_status = Mock()
-    response.json.return_value = body or {}
-    return response
-
-
-def _error_response(status_code: int) -> Mock:
-    """A response mock whose raise_for_status() raises an HTTPStatusError of the given code."""
-    response = Mock()
-    response.status_code = status_code
-
-    def _raise() -> None:
-        inner = Mock()
-        inner.status_code = status_code
-        raise httpx.HTTPStatusError("boom", request=Mock(), response=inner)
-
-    response.raise_for_status = _raise
-    return response
-
-
-def _request_answering(response: Mock) -> Mock:
-    """A stand-in for the `Requester` handed to `TableflowApi` that answers with `response`,
-    applying the `status_exceptions` / `error_prefix` the caller passed just as the real
-    `ServiceClient.request` would."""
-
-    def serve(*args: Any, status_exceptions=None, error_prefix=None, **kwargs: Any) -> Mock:
-        apply_status_policy(response, status_exceptions, error_prefix)
-        return response
-
-    return Mock(side_effect=serve)
-
-
-def _failing_request(status_code: int) -> Mock:
-    return _request_answering(_error_response(status_code))
 
 
 def _topic_body(*, display_name: str = "orders", phase: str = "PENDING") -> dict:
@@ -108,7 +74,7 @@ class TestTableflowApiComposition:
     def test_api_receives_the_connections_environment_and_cluster_resolver(self) -> None:
         conn = _connect(database_kafka_cluster_id="lkc-9")
         api = conn.get_tableflow_api()
-        assert api._tableflow_topic_params() == {
+        assert api._topic_params() == {
             "environment": "env-1",
             "spec.kafka_cluster": "lkc-9",
         }
@@ -147,7 +113,7 @@ class TestEnableTableflow:
 
     def test_posts_expected_body(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         topic = api.enable(
             "orders",
             table_formats=TableFormat.ICEBERG,
@@ -165,7 +131,7 @@ class TestEnableTableflow:
 
     def test_both_formats_collection_reaches_body(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         api.enable(
             "orders",
             table_formats={TableFormat.DELTA, TableFormat.ICEBERG},
@@ -177,7 +143,7 @@ class TestEnableTableflow:
 
     def test_409_raises_already_exists(self) -> None:
         api = _api()
-        api._request = _failing_request(409)
+        api._request = failing_request(409)
         with pytest.raises(TableflowTopicAlreadyExistsError) as exc:
             api.enable("orders", table_formats=TableFormat.ICEBERG, storage=ManagedStorage())
         assert exc.value.table_name == "orders"
@@ -185,7 +151,7 @@ class TestEnableTableflow:
     def test_blocks_for_running_by_default(self, mocker) -> None:
         # No wait_for_running argument -> default (True) must poll to RUNNING, not return PENDING.
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None]))
         api._get_topic = Mock(  # type: ignore[method-assign]
             return_value=TableflowTopic.from_response(_topic_body(phase="RUNNING"))
@@ -196,7 +162,7 @@ class TestEnableTableflow:
 
     def test_wait_for_running_polls_to_running(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None]))
         api._get_topic = Mock(  # type: ignore[method-assign]
             return_value=TableflowTopic.from_response(_topic_body(phase="RUNNING"))
@@ -212,7 +178,7 @@ class TestEnableTableflow:
     def test_wait_for_running_survives_a_timed_out_poll(self, mocker) -> None:
         """One slow `get` poll is 'no news yet', not a failure (#236)."""
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None] * 2))
         api._get_topic = Mock(  # type: ignore[method-assign]
             side_effect=[
@@ -231,7 +197,7 @@ class TestEnableTableflow:
 
     def test_wait_for_running_raises_on_failed(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         failed = _topic_body(phase="FAILED")
         failed["status"]["error_message"] = "schema boom"
         failed["status"]["failing_table_formats"] = [
@@ -249,7 +215,7 @@ class TestEnableTableflow:
 
     def test_wait_for_running_times_out(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         # No backoff iterations: the topic never leaves PENDING, so the wait gives up.
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         with pytest.raises(OperationalError, match="did not reach RUNNING within"):
@@ -263,7 +229,7 @@ class TestEnableTableflow:
 
     def test_other_error_status_raises_operational(self) -> None:
         api = _api()
-        api._request = _failing_request(422)
+        api._request = failing_request(422)
         with pytest.raises(OperationalError) as exc:
             api.enable("orders", table_formats=TableFormat.ICEBERG, storage=ManagedStorage())
         assert exc.value.http_status_code == 422
@@ -280,15 +246,13 @@ class TestEnableTableflow:
             raise httpx.HTTPStatusError("boom", request=Mock(), response=inner)
 
         response.raise_for_status = _raise
-        api._request = _request_answering(response)
+        api._request = request_answering(response)
         with pytest.raises(OperationalError, match="bad storage config"):
             api.enable("orders", table_formats=TableFormat.ICEBERG, storage=ManagedStorage())
 
     def test_wait_for_running_returns_immediately_if_already_running(self) -> None:
         api = _api()
-        api._request = Mock(
-            return_value=_ok_response(_topic_body(phase="RUNNING"), status_code=202)
-        )
+        api._request = Mock(return_value=ok_response(_topic_body(phase="RUNNING"), status_code=202))
         api._get_topic = Mock(side_effect=AssertionError("should not poll"))  # type: ignore[method-assign]
         topic = api.enable(
             "orders",
@@ -304,7 +268,7 @@ class TestGetTableflow:
 
     def test_get_shapes_request(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body()))
+        api._request = Mock(return_value=ok_response(_topic_body()))
         api.get("orders")
         args, kwargs = api._request.call_args
         assert args[0] == "/tableflow/v1/tableflow-topics/orders"
@@ -312,14 +276,14 @@ class TestGetTableflow:
 
     def test_404_raises_not_found(self) -> None:
         api = _api()
-        api._request = _failing_request(404)
+        api._request = failing_request(404)
         with pytest.raises(TableflowTopicNotFoundError) as exc:
             api.get("orders")
         assert exc.value.table_name == "orders"
 
     def test_other_error_status_raises_operational(self) -> None:
         api = _api()
-        api._request = _failing_request(500)
+        api._request = failing_request(500)
         with pytest.raises(OperationalError) as exc:
             api.get("orders")
         assert exc.value.http_status_code == 500
@@ -336,7 +300,7 @@ class TestGetTableflow:
             raise httpx.HTTPStatusError("boom", request=Mock(), response=inner)
 
         response.raise_for_status = _raise
-        api._request = _request_answering(response)
+        api._request = request_answering(response)
         with pytest.raises(OperationalError, match="internal server error"):
             api.get("orders")
 
@@ -346,7 +310,7 @@ class TestDisableTableflow:
 
     def test_delete_shapes_request(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         api.disable("orders", wait_for_removal=False)  # asserts request shape only
         args, kwargs = api._request.call_args
         assert args[0] == "/tableflow/v1/tableflow-topics/orders"
@@ -355,13 +319,13 @@ class TestDisableTableflow:
 
     def test_404_raises_not_found(self) -> None:
         api = _api()
-        api._request = _failing_request(404)
+        api._request = failing_request(404)
         with pytest.raises(TableflowTopicNotFoundError):
             api.disable("orders")
 
     def test_other_error_status_raises_operational(self) -> None:
         api = _api()
-        api._request = _failing_request(500)
+        api._request = failing_request(500)
         with pytest.raises(OperationalError) as exc:
             api.disable("orders")
         assert exc.value.http_status_code == 500
@@ -378,14 +342,14 @@ class TestDisableTableflow:
             raise httpx.HTTPStatusError("boom", request=Mock(), response=inner)
 
         response.raise_for_status = _raise
-        api._request = _request_answering(response)
+        api._request = request_answering(response)
         with pytest.raises(OperationalError, match="cannot disable right now"):
             api.disable("orders")
 
     def test_waits_for_removal_by_default(self, mocker) -> None:
         # No wait_for_removal argument -> the default (True) must poll until the topic 404s.
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         api._get_topic = Mock(  # type: ignore[method-assign]
             side_effect=TableflowTopicNotFoundError("gone", table_name="orders")
@@ -395,7 +359,7 @@ class TestDisableTableflow:
 
     def test_wait_for_removal_polls_until_not_found(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None]))
         api._get_topic = Mock(  # type: ignore[method-assign]
             side_effect=[
@@ -409,7 +373,7 @@ class TestDisableTableflow:
     def test_wait_for_removal_survives_a_timed_out_poll(self, mocker) -> None:
         """A slow `get` poll during removal confirmation is retried, not fatal (#236)."""
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None] * 2))
         api._get_topic = Mock(  # type: ignore[method-assign]
             side_effect=[
@@ -425,7 +389,7 @@ class TestDisableTableflow:
         """The unpaced probe before the polling loop is also tolerant of one slow GET (#236): the
         DELETE already succeeded, so a timeout here must fall into the loop, not abort."""
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None]))
         api._get_topic = Mock(  # type: ignore[method-assign]
             side_effect=[
@@ -447,7 +411,7 @@ class TestDisableTableflow:
         )
         backoff = mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         api._get_topic = Mock(  # type: ignore[method-assign]
             side_effect=RequestTimeoutError("error sending request: ReadTimeout: slow")
         )
@@ -463,7 +427,7 @@ class TestDisableTableflow:
         is raised with the last RequestTimeoutError chained as its cause (#236)."""
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None]))
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         slow = RequestTimeoutError("error sending request: ReadTimeout: slow")
         api._get_topic = Mock(side_effect=slow)  # type: ignore[method-assign]
 
@@ -474,7 +438,7 @@ class TestDisableTableflow:
 
     def test_wait_for_removal_returns_when_already_gone(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         api._get_topic = Mock(  # type: ignore[method-assign]
             side_effect=TableflowTopicNotFoundError("gone", table_name="orders")
@@ -484,7 +448,7 @@ class TestDisableTableflow:
 
     def test_wait_for_removal_times_out(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(status_code=204))
+        api._request = Mock(return_value=ok_response(status_code=204))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         # Topic never 404s, so removal can't be confirmed within the budget.
         api._get_topic = Mock(  # type: ignore[method-assign]
@@ -500,7 +464,7 @@ class TestUpdateTableflow:
 
     def test_table_formats_only_reaches_body_without_config(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         api.update(
             "orders",
             table_formats={TableFormat.DELTA, TableFormat.ICEBERG},
@@ -515,7 +479,7 @@ class TestUpdateTableflow:
 
     def test_config_only_reaches_body_without_table_formats(self) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         api.update(
             "orders",
             config=TableflowTopicConfig(retention_ms=604800000),
@@ -541,7 +505,7 @@ class TestUpdateTableflow:
 
     def test_404_raises_not_found(self) -> None:
         api = _api()
-        api._request = _failing_request(404)
+        api._request = failing_request(404)
         with pytest.raises(TableflowTopicNotFoundError) as exc:
             api.update("orders", table_formats=TableFormat.ICEBERG)
         assert exc.value.table_name == "orders"
@@ -558,7 +522,7 @@ class TestUpdateTableflow:
             raise httpx.HTTPStatusError("boom", request=Mock(), response=inner)
 
         response.raise_for_status = _raise
-        api._request = _request_answering(response)
+        api._request = request_answering(response)
         with pytest.raises(OperationalError, match="bad retention_ms") as exc:
             api.update("orders", table_formats=TableFormat.ICEBERG)
         assert exc.value.http_status_code == 422
@@ -577,14 +541,14 @@ class TestUpdateTableflow:
             raise httpx.HTTPStatusError("boom", request=Mock(), response=inner)
 
         response.raise_for_status = _raise
-        api._request = _request_answering(response)
+        api._request = request_answering(response)
         with pytest.raises(OperationalError, match="no more details") as exc:
             api.update("orders", table_formats=TableFormat.ICEBERG)
         assert exc.value.http_status_code == 422
 
     def test_other_error_status_falls_back_when_body_unparseable(self) -> None:
         api = _api()
-        api._request = _failing_request(500)
+        api._request = failing_request(500)
         with pytest.raises(OperationalError, match="no more details") as exc:
             api.update("orders", table_formats=TableFormat.ICEBERG)
         assert exc.value.http_status_code == 500
@@ -592,7 +556,7 @@ class TestUpdateTableflow:
     def test_blocks_for_running_by_default(self, mocker) -> None:
         # No wait_for_running argument -> default (True) must poll to RUNNING, not return PENDING.
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None]))
         api._get_topic = Mock(  # type: ignore[method-assign]
             return_value=TableflowTopic.from_response(_topic_body(phase="RUNNING"))
@@ -603,7 +567,7 @@ class TestUpdateTableflow:
 
     def test_wait_for_running_raises_on_failed(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         failed = _topic_body(phase="FAILED")
         failed["status"]["error_message"] = "schema boom"
         failed["status"]["failing_table_formats"] = [
@@ -616,7 +580,7 @@ class TestUpdateTableflow:
 
     def test_wait_for_running_times_out(self, mocker) -> None:
         api = _api()
-        api._request = Mock(return_value=_ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         with pytest.raises(OperationalError, match="did not reach RUNNING within"):
             api.update(
@@ -625,9 +589,7 @@ class TestUpdateTableflow:
 
     def test_wait_for_running_returns_immediately_if_already_running(self) -> None:
         api = _api()
-        api._request = Mock(
-            return_value=_ok_response(_topic_body(phase="RUNNING"), status_code=202)
-        )
+        api._request = Mock(return_value=ok_response(_topic_body(phase="RUNNING"), status_code=202))
         api._get_topic = Mock(side_effect=AssertionError("should not poll"))  # type: ignore[method-assign]
         topic = api.update("orders", table_formats=TableFormat.ICEBERG, wait_for_running=True)
         assert topic.phase is TableflowPhase.RUNNING
