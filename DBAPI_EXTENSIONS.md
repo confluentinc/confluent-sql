@@ -35,6 +35,7 @@ For comprehensive details on streaming queries, polling patterns, and changelog 
 - [Streaming Query Support](#streaming-query-support) - Comprehensive streaming guide
 - [Statement Lifecycle Management](#statement-lifecycle-management) - DDL, dry-run, naming, stopping, deletion
 - [Tableflow Lifecycle](#tableflow-lifecycle) - Enable, read, and disable Iceberg/Delta sinks
+- [Lightning Tables (RTCE)](#lightning-tables-rtce) - Enable, get status, update, and disable low-latency lookup tables
 - [Flink Artifacts](#flink-artifacts) - Upload and manage UDF packages
 - [Introspection and Metadata](#introspection-and-metadata) - Properties for query state
 - [Performance Monitoring](#performance-monitoring) - Fetch metrics
@@ -663,10 +664,10 @@ assert set(topic.spec.table_formats) == {TableFormat.ICEBERG, TableFormat.DELTA}
 The Tableflow API addresses the cluster by its `lkc-…` id, which the connection must know. Either:
 
 - Pass `database_kafka_cluster_id` to `connect()` (works with only a `tableflow_api_key` pair), or
-- Let it resolve lazily from `database` (the cluster name) via CMK on first use — this path
-  requires a **global** API key, and the resolved id is cached for the connection's life. A name
-  that matches more than one cluster raises, listing the candidate ids so you can disambiguate with
-  `database_kafka_cluster_id`.
+- Let it resolve lazily from `database` (the cluster name) via CMK on first use. This works with
+  a global API key, a `cloud_api_key` pair, or `auth="oauth"`, and the resolved id is cached for the
+  connection's life. A name that matches more than one cluster raises, listing the candidate ids so
+  you can disambiguate with `database_kafka_cluster_id`.
 
 ### `enable()` — add an Iceberg/Delta sink
 
@@ -697,7 +698,7 @@ assert topic.phase is TableflowPhase.RUNNING   # blocked to RUNNING by default
 
 ```python
 topic = tableflow.get("orders")
-print(topic.phase)                       # TableflowPhase.PENDING / RUNNING / FAILED
+print(topic.phase)                       # PENDING / RUNNING / FAILED (a TableflowPhase)
 print(topic.spec.table_formats)          # [TableFormat.ICEBERG, ...]
 ```
 
@@ -776,6 +777,91 @@ for table in ("orders", "shipments", "returns"):
 
 ---
 
+## Lightning Tables (RTCE)
+
+A lightning table makes the Kafka topic backing a Flink table available for low-latency lookups
+(Confluent's real-time context engine, "RTCE"). Four `RtceApi` methods manage that enablement; get
+the client with `Connection.get_rtce_api()` (peer to `get_tableflow_api()` and
+`get_artifacts_api()`). This covers turning enablement on and off and checking its status only; it
+does not query a lightning table. Like Tableflow, `table_name` is both the Flink table and its
+backing topic, with no escaping or casing translation, but it must start with a letter and contain
+only letters, digits and underscores. That rule is the RTCE API's own, and narrower than Kafka's: a
+table named with hyphens or dots (`orders-v2`, `sales.orders`) can't be a lightning table, and the
+driver rejects such a name before sending anything.
+
+> **Credentials.** Lightning tables are a control-plane surface. They need a global API key, a
+> "Cloud resource management" key passed as `cloud_api_key`/`cloud_api_secret` (used only when no
+> global key is given; the same pair Artifacts uses), or an interactive `auth="oauth"` login.
+> The connection also needs its cloud and region (from `cloud_provider`/`cloud_region`, inferred
+> from `database`, or a standard `https://flink.<region>.<cloud>.confluent.cloud` `endpoint`), and
+> the cluster id, [as for Tableflow](#cluster-id-resolution); the account and region must have
+> lightning tables enabled.
+
+```python
+rtce = connection.get_rtce_api()   # used by every example below
+```
+
+### `enable()` — turn lightning tables on
+
+```python
+from confluent_sql import RtcePhase
+
+topic = rtce.enable("orders", description="Orders, for the lookup service")
+assert topic.phase is RtcePhase.ACTIVE   # blocked to ACTIVE by default
+```
+
+**Behavior notes:**
+
+- `description` is required (1 to 2048 characters); pass the model or table description.
+- Blocks until `ACTIVE` by default (`wait_for_active=True`, bounded by `timeout`, 300 seconds),
+  raising `OperationalError` on `FAILED` with the server's `error_message` and `resolution`. A
+  `DEGRADED` topic (still queryable, but data updates may be delayed) is not treated as settled; the
+  wait keeps polling for `ACTIVE`. Pass `wait_for_active=False` to return as soon as the create is
+  accepted (typically `PENDING`). A wait that times out names the last phase it saw and the server's
+  explanation of it, so a topic stuck in `DEGRADED` says so.
+- Raises `RtceTopicAlreadyExistsError` if already enabled (HTTP 409), `InterfaceError` for an invalid
+  table name or description, or `ProgrammingError` if no credential is available or the cloud, region
+  or cluster id can't be determined.
+
+### `get()` — read current state
+
+```python
+topic = rtce.get("orders")
+print(topic.phase)                  # ACTIVE / DEGRADED / FAILED / ... (an RtcePhase)
+print(topic.status.message)         # a short reason, when the server gives one
+print(topic.status.error_message, topic.status.resolution)   # set for FAILED and DEGRADED
+```
+
+`RtcePhase` is an extensible enum: a phase this driver doesn't know yet parses to
+`RtcePhase.UNKNOWN` instead of breaking the read. Raises `RtceTopicNotFoundError` (HTTP 404) if
+lightning tables aren't enabled for the table.
+
+### `update()` — change the description
+
+```python
+rtce.update("orders", description="Orders and returns")
+```
+
+`description` is the only mutable field (`cloud`, `region` and the table name are fixed at
+creation). Blocks by default until the topic is queryable (`wait_for_queryable=True`, bounded by
+`timeout`): `ACTIVE` *or* `DEGRADED`, unlike `enable()`, which waits for `ACTIVE`. A degradation is
+about the data feed, which a description change neither causes nor fixes, so waiting it out would
+only time out an update that was applied. Pass `wait_for_queryable=False` to return as soon as the
+`PATCH` is accepted. Raises `RtceTopicNotFoundError` if not enabled.
+
+### `disable()` — turn lightning tables off
+
+```python
+rtce.disable("orders")   # blocks until confirmed gone by default
+```
+
+Deletion is asynchronous. Blocks until removal is confirmed by default (`wait_for_removal=True`),
+polling `get` until it `404`s, so a following `DROP TABLE` can't race it: dropping the Flink table
+drops its backing topic. Pass `wait_for_removal=False` to return as soon as the `DELETE` is
+accepted. Raises `RtceTopicNotFoundError` if it wasn't enabled.
+
+---
+
 ## Flink Artifacts
 
 Flink artifacts are how user code -- a UDF packaged as a JAR (Java) or a ZIP (Python) -- gets into
@@ -790,6 +876,9 @@ A runnable end-to-end example -- build a Python UDF, upload it, call it from SQL
 > **Credentials.** Artifacts need a global API key, or a "Cloud resource management" key passed as
 > `cloud_api_key`/`cloud_api_secret` (used only when no global key is given). A Tableflow or Flink
 > key won't work, and neither will BYOIDC -- like Tableflow, artifacts are a control-plane surface.
+> The same `cloud_api_key` pair also covers [Lightning tables](#lightning-tables-rtce) and the
+> organization and Kafka cluster lookups that infer `organization_id`, `cloud_provider` /
+> `cloud_region` and the cluster id.
 
 The artifact operations live on an `ArtifactsApi` object, returned by
 `Connection.get_artifacts_api()` (composed on first call, then cached):

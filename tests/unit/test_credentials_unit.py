@@ -308,9 +308,10 @@ class TestAuthMethodKeys:
         with pytest.raises(InterfaceError, match="^flink_api_key and flink_api_secret must be"):
             _params(**_scope(KeyScope.FLINK, key, secret))
 
-    def test_global_only_surface_ignores_dedicated_pairs(self) -> None:
-        assert _params(**FLINK_KEY, **_scope(KeyScope.TABLEFLOW)).pair_for(None) is None
-        assert _params(**GLOBAL_KEY).pair_for(None) == ("gk", "gs")
+    def test_surface_ignores_other_surfaces_dedicated_pairs(self) -> None:
+        flat = {**FLINK_KEY, **_scope(KeyScope.TABLEFLOW)}
+        assert _params(**flat).pair_for(KeyScope.CLOUD) is None
+        assert _params(**GLOBAL_KEY).pair_for(KeyScope.CLOUD) == ("gk", "gs")
 
     @pytest.mark.parametrize(
         ("flat", "pair"),
@@ -432,20 +433,25 @@ class TestModeValidation:
         assert not _params(**FLINK_KEY).is_byoidc
 
 
-class TestHasGlobalReach:
+class TestReaches:
+    """`reaches(surface)`: whether connect() can already use a surface, e.g. to list organizations
+    (ORGANIZATION) or query CMK for the cluster and its cloud/region."""
+
+    @pytest.mark.parametrize("surface", [ControlPlaneSurface.CMK, ControlPlaneSurface.ORGANIZATION])
     @pytest.mark.parametrize(
         ("flat", "reach"),
         [
             ({"auth": "oauth"}, True),
             (GLOBAL_KEY, True),
             ({**GLOBAL_KEY, **FLINK_KEY}, True),
+            ({**FLINK_KEY, **_scope(KeyScope.CLOUD)}, True),
             (FLINK_KEY, False),
-            ({**FLINK_KEY, **_scope(KeyScope.CLOUD)}, False),
+            ({**FLINK_KEY, **_scope(KeyScope.TABLEFLOW)}, False),
             (BYOIDC, False),
         ],
     )
-    def test_oauth_or_complete_global_pair(self, flat, reach) -> None:
-        assert _params(**flat).has_global_reach is reach
+    def test_oauth_or_a_global_or_cloud_pair(self, surface, flat, reach) -> None:
+        assert _params(**flat).reaches(surface) is reach
 
 
 class TestAuthMethodValueSemantics:
@@ -468,7 +474,7 @@ class TestAuthMethodValueSemantics:
         with pytest.raises(TypeError):
             params.keys[KeyScope.FLINK] = KeyPair("fk", "fs")  # type: ignore[index]
         source[KeyScope.GLOBAL] = KeyPair("other", "other")  # a later change to the caller's dict
-        assert params.pair_for(None) == ("gk", "gs")
+        assert params.pair_for(KeyScope.CLOUD) == ("gk", "gs")
 
     def test_fields_are_frozen(self) -> None:
         with pytest.raises(dataclasses.FrozenInstanceError):
@@ -481,7 +487,7 @@ class TestConstructors:
             {KeyScope.GLOBAL: ("gk", "gs"), KeyScope.TABLEFLOW: KeyPair("tk", "ts")}
         )
 
-        assert params.pair_for(None) == ("gk", "gs")
+        assert params.pair_for(KeyScope.CLOUD) == ("gk", "gs")
         assert params.keys[KeyScope.TABLEFLOW] == KeyPair("tk", "ts")
 
     def test_api_key_validates(self) -> None:

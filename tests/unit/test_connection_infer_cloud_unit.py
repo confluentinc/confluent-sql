@@ -17,10 +17,10 @@ from confluent_sql import (
     Timeouts,
     connect,
 )
-from confluent_sql.artifacts import ArtifactScope
 from confluent_sql.connection import Connection
 from confluent_sql.credentials import ControlPlaneSurface
 from confluent_sql.service_client import apply_status_policy
+from confluent_sql.transport import CloudScope
 
 ENV = "env-abc123"
 DB = "my_cluster"
@@ -130,7 +130,7 @@ class TestInference:
 
     def test_artifact_scope_uses_inferred_values(self, cmk: FakeCmk) -> None:
         api = _connect().get_artifacts_api()
-        assert api._artifact_scope() == ArtifactScope("AWS", "us-east-2")
+        assert api._scope() == CloudScope("AWS", "us-east-2")
 
     def test_seeded_cluster_id_uses_get_by_id_and_needs_no_database(self, cmk: FakeCmk) -> None:
         conn = _connect(database="", database_kafka_cluster_id="lkc-1")
@@ -228,7 +228,7 @@ class TestPrecedence:
             cloud_provider="gcp",
             cloud_region="eu-west-1",
         )
-        assert conn.get_artifacts_api()._artifact_scope() == ArtifactScope("GCP", "eu-west-1")
+        assert conn.get_artifacts_api()._scope() == CloudScope("GCP", "eu-west-1")
         assert cmk.calls == []
 
 
@@ -402,7 +402,7 @@ class TestGate:
         assert cmk.calls == []
 
     def test_flink_key_only_cannot_infer(self, cmk: FakeCmk) -> None:
-        with pytest.raises(InterfaceError, match="global API key"):
+        with pytest.raises(InterfaceError, match="global or cloud API key"):
             _connect(
                 global_api_key="",
                 global_api_secret="",
@@ -410,6 +410,22 @@ class TestGate:
                 flink_api_secret="fs",
             )
         assert cmk.calls == []
+
+    def test_cloud_key_infers_endpoint_from_cmk_with_the_cloud_credential(
+        self, cmk: FakeCmk
+    ) -> None:
+        """A cloud (resource management) key, no global key, can look up the cluster."""
+        conn = _connect(
+            global_api_key="",
+            global_api_secret="",
+            flink_api_key="fk",
+            flink_api_secret="fs",
+            cloud_api_key="ck",
+            cloud_api_secret="cs",
+        )
+        assert conn._transport.flink_endpoint == "https://flink.us-east-2.aws.confluent.cloud"
+        assert conn._resolve_kafka_cluster_id() == "lkc-1"
+        assert [surface for surface, _ in cmk.calls] == [ControlPlaneSurface.CMK]
 
     def test_byoidc_cannot_infer(self, cmk: FakeCmk) -> None:
         with pytest.raises(InterfaceError, match="Cloud provider is required"):
