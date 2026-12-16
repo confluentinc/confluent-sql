@@ -170,14 +170,6 @@ class TestEnable:
             api.enable("orders", description=description)
         api._request.assert_not_called()
 
-    @pytest.mark.parametrize("name", ["", "1abc", "has-dash", "has space", "a.b"])
-    def test_table_name_is_validated_before_any_request(self, name: str) -> None:
-        api = _api()
-        api._request = Mock()
-        with pytest.raises(InterfaceError, match="table name"):
-            api.enable(name, description=DESCRIPTION)
-        api._request.assert_not_called()
-
     def test_unknown_cloud_and_region_raise_programming_error(self) -> None:
         api = _api(cloud_provider=None, cloud_region=None, endpoint="https://flink.example.com")
         api._request = Mock()
@@ -225,6 +217,30 @@ class TestEnable:
         api._get_enablement = Mock(return_value=RtceTopic.from_response(failed))  # type: ignore[method-assign]
         with pytest.raises(OperationalError, match="topic gone.*recreate it"):
             api.enable("orders", description=DESCRIPTION)
+
+
+class TestTableNameValidation:
+    """Every method that puts the name in a URL rejects a malformed one before any request (so
+    `orders#suffix` can't address `orders` as a URL fragment, nor `x/../y` another resource)."""
+
+    CALLS = [
+        pytest.param(lambda api, name: api.enable(name, description=DESCRIPTION), id="enable"),
+        pytest.param(lambda api, name: api.get(name), id="get"),
+        pytest.param(lambda api, name: api.update(name, description=DESCRIPTION), id="update"),
+        pytest.param(lambda api, name: api.disable(name), id="disable"),
+    ]
+
+    @pytest.mark.parametrize("call", CALLS)
+    @pytest.mark.parametrize(
+        "name",
+        ["", "1abc", "has-dash", "has space", "a.b", "orders#suffix", "orders?x=1", "a/../b"],
+    )
+    def test_malformed_name_is_rejected_before_any_request(self, call, name: str) -> None:
+        api = _api(resolve_kafka_cluster_id=Mock(side_effect=AssertionError("no cluster lookup")))
+        api._request = Mock()
+        with pytest.raises(InterfaceError, match="table name"):
+            call(api, name)
+        api._request.assert_not_called()
 
 
 class TestGet:

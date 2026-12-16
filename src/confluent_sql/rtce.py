@@ -303,11 +303,13 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         `GET /rtce/v1/rtce-topics/{topic_name}`.
 
         Raises:
+            InterfaceError: If table_name is invalid.
             ProgrammingError: If no control-plane credential is available or the cluster id can't
                 be resolved.
             RtceTopicNotFoundError: If not enabled for the topic (HTTP 404).
             OperationalError: On other API errors.
         """
+        _validate_table_name(table_name)
         return self._get_enablement(table_name, BACKGROUND)
 
     def update(
@@ -323,12 +325,13 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         `PATCH /rtce/v1/rtce-topics/{topic_name}`.
 
         Raises:
-            InterfaceError: If description is invalid.
+            InterfaceError: If table_name or description is invalid.
             ProgrammingError: If no control-plane credential is available or the cluster id can't
                 be resolved.
             RtceTopicNotFoundError: If not enabled for the topic (HTTP 404).
             OperationalError: On other API errors, on FAILED during a wait, or on wait timeout.
         """
+        _validate_table_name(table_name)
         _validate_description(description)
         payload = build_update_payload(
             description=description,
@@ -356,9 +359,11 @@ class RtceApi(TableEnablementApi[RtceTopic]):
             timeout: Maximum seconds to wait when wait_for_removal is True.
 
         Raises:
+            InterfaceError: If table_name is invalid.
             ProgrammingError: If no control-plane credential is available or the cluster id can't
                 be resolved.
             RtceTopicNotFoundError: If not enabled for the topic (HTTP 404).
             OperationalError: On other API errors, or on wait timeout.
         """
+        _validate_table_name(table_name)
         self._delete_enablement(table_name, wait_for_removal=wait_for_removal, timeout=timeout)

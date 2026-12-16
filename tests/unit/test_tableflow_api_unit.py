@@ -281,6 +281,13 @@ class TestGetTableflow:
             api.get("orders")
         assert exc.value.table_name == "orders"
 
+    def test_name_is_percent_encoded_in_the_path(self) -> None:
+        """A reserved character can't turn part of the name into a fragment or another path."""
+        api = _api()
+        api._request = Mock(return_value=ok_response(_topic_body()))
+        api.get("orders#suffix")
+        assert api._request.call_args.args[0] == "/tableflow/v1/tableflow-topics/orders%23suffix"
+
     def test_other_error_status_raises_operational(self) -> None:
         api = _api()
         api._request = failing_request(500)

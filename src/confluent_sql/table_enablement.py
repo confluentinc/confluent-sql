@@ -21,6 +21,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from enum import StrEnum
 from typing import ClassVar, Generic, Protocol, TypeVar
+from urllib.parse import quote
 
 from .context import Context
 from .exceptions import OperationalError, TableEnablementError
@@ -93,6 +94,11 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
             KAFKA_CLUSTER_PARAM: self._resolve_kafka_cluster_id(),
         }
 
+    def _path(self, table_name: str) -> str:
+        """The item path, with `table_name` percent-encoded so a reserved character (`#`, `?`,
+        `/`) can't turn part of it into a fragment, query or another path segment."""
+        return f"{self.RESOURCE_PATH}/{quote(table_name, safe='')}"
+
     def _not_found(self, table_name: str) -> StatusExceptions:
         """The 404 -> `NOT_FOUND_ERROR` mapping shared by the calls that address an existing
         enablement."""
@@ -106,7 +112,7 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
         """`GET {RESOURCE_PATH}/{table_name}`, bounded by `ctx`: the `Context` of the wait it is
         part of, or `BACKGROUND`."""
         response = self._request(
-            f"{self.RESOURCE_PATH}/{table_name}",
+            self._path(table_name),
             params=self._enablement_params(),
             status_exceptions=self._not_found(table_name),
             error_prefix=f"Error reading {self.LABEL}",
@@ -139,7 +145,7 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
         """`PATCH {RESOURCE_PATH}/{table_name}`; 404 raises `NOT_FOUND_ERROR`."""
         logger.info(f"Updating {self.LABEL} for table '{table_name}'")
         response = self._request(
-            f"{self.RESOURCE_PATH}/{table_name}",
+            self._path(table_name),
             method="PATCH",
             json=payload,
             status_exceptions=self._not_found(table_name),
@@ -154,7 +160,7 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
         asynchronous: with `wait_for_removal`, poll `get` until it 404s."""
         logger.info(f"Disabling {self.LABEL} for table '{table_name}'")
         self._request(
-            f"{self.RESOURCE_PATH}/{table_name}",
+            self._path(table_name),
             method="DELETE",
             params=self._enablement_params(),
             status_exceptions=self._not_found(table_name),

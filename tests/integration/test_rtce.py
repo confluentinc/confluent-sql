@@ -21,6 +21,7 @@ Set CONFLUENT_ORG_ID with either key if it sees several organizations.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import uuid
 from collections.abc import Generator
@@ -125,10 +126,8 @@ def test_enable_update_disable_arc(rtce_connection: Connection, rtce_table_name:
     conn, table = rtce_connection, rtce_table_name
     conn.execute_snapshot_ddl(f"CREATE TABLE `{table}` (id INT, description STRING)")
     rtce = conn.get_rtce_api()
-    enabled = False
     try:
         topic = rtce.enable(table, description="confluent-sql integration test")
-        enabled = True
         assert topic.phase is RtcePhase.ACTIVE
         assert topic.spec.topic_name == table
 
@@ -142,13 +141,14 @@ def test_enable_update_disable_arc(rtce_connection: Connection, rtce_table_name:
         assert rtce.get(table).spec.description == "updated by the integration test"
 
         rtce.disable(table)  # blocks until gone
-        enabled = False
         with pytest.raises(RtceTopicNotFoundError):
             rtce.get(table)
     finally:
-        try:
-            if enabled:
-                rtce.disable(table)
-        finally:
-            with conn.closing_cursor() as cursor:
-                cursor.execute(f"DROP TABLE IF EXISTS `{table}`")
+        # Always try to disable, even if enable() raised: it may have been accepted and then timed
+        # out or gone FAILED. A 404 means nothing is left to remove. Any other failure propagates
+        # and skips the DROP, since dropping the table drops its backing topic, which must not
+        # race an RTCE that may still be active.
+        with contextlib.suppress(RtceTopicNotFoundError):
+            rtce.disable(table)
+        with conn.closing_cursor() as cursor:
+            cursor.execute(f"DROP TABLE IF EXISTS `{table}`")
