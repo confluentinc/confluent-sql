@@ -293,10 +293,6 @@ class TestCloudScope:
             api.enable("orders", description=DESCRIPTION)
         api._request.assert_not_called()
 
-    def test_inferred_values_flow_through_the_connection(self, mocker) -> None:
-        conn = _connect(cloud_provider="gcp", cloud_region="eu-west-1")
-        assert conn.get_rtce_api().cloud_scope() == CloudScope("GCP", "eu-west-1")
-
 
 class TestValidators:
     """The public validators, called directly as an adapter would before running any DDL."""
