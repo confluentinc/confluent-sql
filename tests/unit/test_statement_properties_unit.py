@@ -2,16 +2,19 @@
 
 import json
 import re
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 
 import confluent_sql
 from confluent_sql import InterfaceError
+from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.statement_properties import (
     DRIVER_OWNED_PROPERTIES,
     Property,
     PropertyValue,
+    ScanBoundedMode,
     ScanStartupMode,
     SnapshotMode,
     SnapshotWriteMode,
@@ -60,6 +63,7 @@ class TestProperty:
             (Property.STATE_TTL, "sql.state-ttl"),
             (Property.LOCAL_TIME_ZONE, "sql.local-time-zone"),
             (Property.SCAN_STARTUP_MODE, "sql.tables.scan.startup.mode"),
+            (Property.SCAN_BOUNDED_MODE, "sql.tables.scan.bounded.mode"),
         ],
     )
     def test_property_member_pins_exact_wire_key(self, member, wire_key):
@@ -133,6 +137,33 @@ class TestScanStartupMode:
         assert "group-offsets" not in {member.value for member in ScanStartupMode}
 
 
+class TestScanBoundedMode:
+    """The scan.bounded.mode value enum -- Confluent's set, limited to what a SET can complete."""
+
+    @pytest.mark.parametrize(
+        ("member", "wire_value"),
+        [
+            (ScanBoundedMode.LATEST_OFFSET, "latest-offset"),
+            (ScanBoundedMode.TIMESTAMP, "timestamp"),
+            (ScanBoundedMode.UNBOUNDED, "unbounded"),
+        ],
+    )
+    def test_member_pins_exact_wire_value(self, member, wire_value):
+        """Each member's value and str-equality both equal the wire value exactly."""
+        assert member.value == wire_value
+        assert member == wire_value
+
+    def test_derives_from_property_value(self):
+        assert issubclass(ScanBoundedMode, PropertyValue)
+
+    @pytest.mark.parametrize("absent", ["group-offsets", "specific-offsets"])
+    def test_omits_values_the_statement_option_rejects(self, absent):
+        """No group-offsets (Apache Flink only), and no specific-offsets: valid in a table's own
+        scan.bounded.mode, but the server rejects it as a statement option (see the integration
+        test test_scan_bounded_mode_specific_offsets_is_rejected)."""
+        assert absent not in {member.value for member in ScanBoundedMode}
+
+
 class TestToFlinkDuration:
     """timedelta -> Flink Duration string: whole seconds as `s`, else `ms`, else raise."""
 
@@ -172,13 +203,19 @@ class TestStatementProperties:
         sp = StatementProperties(
             snapshot_write_mode=SnapshotWriteMode.FAST_WRITE,
             state_ttl=timedelta(hours=1),
-            scan_startup_mode=ScanStartupMode.LATEST_OFFSET,
+            scan_startup_mode=ScanStartupMode.TIMESTAMP,
+            scan_startup_timestamp_millis=1_700_000_000_000,
+            scan_bounded_mode=ScanBoundedMode.TIMESTAMP,
+            scan_bounded_timestamp_millis=datetime(2024, 1, 1, tzinfo=UTC),
             local_time_zone="America/Los_Angeles",
         )
         assert sp.to_properties_dict() == {
             "sql.snapshot.write-mode": "fast-write",
             "sql.state-ttl": "3600 s",
-            "sql.tables.scan.startup.mode": "latest-offset",
+            "sql.tables.scan.startup.mode": "timestamp",
+            "sql.tables.scan.startup.timestamp-millis": "1700000000000",
+            "sql.tables.scan.bounded.mode": "timestamp",
+            "sql.tables.scan.bounded.timestamp-millis": "1704067200000",
             "sql.local-time-zone": "America/Los_Angeles",
         }
 
@@ -198,9 +235,16 @@ class TestStatementProperties:
         result = StatementProperties(snapshot_write_mode="turbo-write").to_properties_dict()
         assert result == {"sql.snapshot.write-mode": "turbo-write"}
 
-    def test_scan_startup_bare_string_reaches_wire(self):
-        result = StatementProperties(scan_startup_mode="future-mode").to_properties_dict()
-        assert result == {"sql.tables.scan.startup.mode": "future-mode"}
+    @pytest.mark.parametrize(
+        ("kwargs", "wire_key"),
+        [
+            ({"scan_startup_mode": "future-mode"}, "sql.tables.scan.startup.mode"),
+            ({"scan_bounded_mode": "future-mode"}, "sql.tables.scan.bounded.mode"),
+        ],
+    )
+    def test_scan_mode_bare_string_reaches_wire(self, kwargs, wire_key):
+        result = StatementProperties(**kwargs).to_properties_dict()
+        assert result == {wire_key: "future-mode"}
 
     @pytest.mark.parametrize(
         ("kwargs", "wrong_type", "expected_type"),
@@ -219,6 +263,11 @@ class TestStatementProperties:
                 "SnapshotWriteMode",
             ),
             ({"scan_startup_mode": Property.SCAN_STARTUP_MODE}, "Property", "ScanStartupMode"),
+            (
+                {"scan_bounded_mode": ScanStartupMode.LATEST_OFFSET},
+                "ScanStartupMode",
+                "ScanBoundedMode",
+            ),
         ],
     )
     def test_wrong_enum_member_raises(self, kwargs, wrong_type, expected_type):
@@ -238,8 +287,12 @@ class TestStatementProperties:
     def test_correct_enum_and_bare_string_do_not_raise(self):
         StatementProperties(snapshot_write_mode=SnapshotWriteMode.FAST_WRITE)
         StatementProperties(snapshot_write_mode="anything-goes")
-        StatementProperties(scan_startup_mode=ScanStartupMode.TIMESTAMP)
+        StatementProperties(
+            scan_startup_mode=ScanStartupMode.TIMESTAMP, scan_startup_timestamp_millis=0
+        )
         StatementProperties(scan_startup_mode="anything-goes")
+        StatementProperties(scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET)
+        StatementProperties(scan_bounded_mode="anything-goes")
 
     def test_extra_colliding_with_set_field_raises(self):
         with pytest.raises(
@@ -255,6 +308,14 @@ class TestStatementProperties:
         the extra key is still rejected -- one spelling per property, always via the field."""
         with pytest.raises(InterfaceError, match=r"extra may not contain 'sql\.state-ttl'"):
             StatementProperties(extra={"sql.state-ttl": "3600 s"})
+
+    def test_extra_may_not_carry_scan_bounded_mode(self):
+        with pytest.raises(
+            InterfaceError,
+            match=r"extra may not contain 'sql\.tables\.scan\.bounded\.mode'; "
+            r"set it via the scan_bounded_mode field instead",
+        ):
+            StatementProperties(extra={"sql.tables.scan.bounded.mode": "latest-offset"})
 
     def test_extra_collision_detected_when_keyed_by_enum_member(self):
         """A Property member used as an extra key collides just like its raw string would."""
@@ -275,6 +336,11 @@ class TestStatementProperties:
                 {"scan_startup_mode": 5},
                 "scan_startup_mode",
                 "a ScanStartupMode, a raw str, or None",
+            ),
+            (
+                {"scan_bounded_mode": 5},
+                "scan_bounded_mode",
+                "a ScanBoundedMode, a raw str, or None",
             ),
         ],
     )
@@ -307,6 +373,212 @@ class TestStatementProperties:
         sp = StatementProperties(extra=source)
         source["sql.another-future-option"] = "y"
         assert sp.to_properties_dict() == {"sql.some.future-option": "x"}
+
+
+SCAN_TIMESTAMP_PAIRS = [
+    pytest.param(
+        "scan_startup_mode",
+        "scan_startup_timestamp_millis",
+        "sql.tables.scan.startup.timestamp-millis",
+        ScanStartupMode.TIMESTAMP,
+        ScanStartupMode.LATEST_OFFSET,
+        id="startup",
+    ),
+    pytest.param(
+        "scan_bounded_mode",
+        "scan_bounded_timestamp_millis",
+        "sql.tables.scan.bounded.timestamp-millis",
+        ScanBoundedMode.TIMESTAMP,
+        ScanBoundedMode.LATEST_OFFSET,
+        id="bounded",
+    ),
+]
+"""Each scan mode field with its timestamp companion, that companion's wire key, the mode's
+`timestamp` member, and one other member."""
+
+
+@pytest.mark.parametrize(
+    ("mode_field", "ts_field", "wire_key", "timestamp_mode", "other_mode"), SCAN_TIMESTAMP_PAIRS
+)
+class TestScanTimestampFields:
+    """The `*.timestamp-millis` companions: a datetime (naive taken as UTC) or raw epoch ms, valid
+    only together with their mode's `timestamp` value."""
+
+    @pytest.mark.parametrize(
+        ("moment", "wire"),
+        [
+            pytest.param(datetime(2024, 1, 1, tzinfo=UTC), "1704067200000", id="aware-utc"),
+            pytest.param(
+                datetime(2024, 1, 1, 1, tzinfo=timezone(timedelta(hours=1))),
+                "1704067200000",
+                id="aware-other-zone",
+            ),
+            pytest.param(datetime(2024, 1, 1), "1704067200000", id="naive-is-utc"),
+            pytest.param(
+                datetime(2024, 1, 1, 0, 0, 0, 1999, tzinfo=UTC),
+                "1704067200001",
+                id="sub-ms-floored",
+            ),
+            pytest.param(1_704_067_200_000, "1704067200000", id="raw-int"),
+            # Floor, not truncation toward zero: half a millisecond before the epoch is -1.
+            pytest.param(
+                datetime(1969, 12, 31, 23, 59, 59, 999_500, tzinfo=UTC), "-1", id="pre-epoch-floor"
+            ),
+            # Caveat emptor: an int is not range-checked.
+            pytest.param(-5, "-5", id="raw-int-unchecked"),
+        ],
+    )
+    def test_renders_epoch_millis(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode, moment, wire
+    ):
+        sp = StatementProperties(**{mode_field: timestamp_mode, ts_field: moment})
+        assert sp.to_properties_dict()[wire_key] == wire
+
+    def test_raw_str_timestamp_mode_accepts_timestamp(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode
+    ):
+        """The cross-check compares wire strings, so a raw "timestamp" works like the member."""
+        sp = StatementProperties(**{mode_field: "timestamp", ts_field: 0})
+        assert sp.to_properties_dict()[wire_key] == "0"
+
+    @pytest.mark.parametrize("as_raw_str", [False, True], ids=["enum", "raw-str"])
+    def test_timestamp_mode_requires_timestamp(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode, as_raw_str
+    ):
+        kwargs: dict[str, Any] = {mode_field: "timestamp" if as_raw_str else timestamp_mode}
+        with pytest.raises(InterfaceError, match=rf"{mode_field}='timestamp' requires {ts_field}"):
+            StatementProperties(**kwargs)
+
+    @pytest.mark.parametrize("mode_is_set", [True, False], ids=["other-mode", "mode-unset"])
+    def test_timestamp_requires_timestamp_mode(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode, mode_is_set
+    ):
+        kwargs = {ts_field: 0, mode_field: other_mode if mode_is_set else None}
+        got = f"'{other_mode}'" if mode_is_set else "None"
+        with pytest.raises(
+            InterfaceError,
+            match=rf"{ts_field} requires {mode_field}='timestamp', got {mode_field}={got}",
+        ):
+            StatementProperties(**kwargs)
+
+    @pytest.mark.parametrize(
+        "bad",
+        ["1704067200000", 1.5, True, date(2024, 1, 1), timedelta(hours=1)],
+        ids=["str", "float", "bool", "date", "timedelta"],
+    )
+    def test_wrong_type_raises(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode, bad
+    ):
+        """bool is rejected explicitly: it is an int subclass, but True is no timestamp."""
+        with pytest.raises(
+            InterfaceError,
+            match=rf"{ts_field} must be a datetime, an int, or None, got {type(bad).__name__}",
+        ):
+            StatementProperties(**{mode_field: timestamp_mode, ts_field: bad})
+
+    def test_companion_of_the_other_mode_raises(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode
+    ):
+        """The copy-paste slip: this pair's timestamp mode, the other pair's timestamp. Both halves
+        are unmatched, so it is rejected either way round."""
+        other_ts_field = (
+            "scan_bounded_timestamp_millis"
+            if ts_field == "scan_startup_timestamp_millis"
+            else "scan_startup_timestamp_millis"
+        )
+        with pytest.raises(InterfaceError, match="requires"):
+            StatementProperties(**{mode_field: timestamp_mode, other_ts_field: 0})
+
+    def test_extra_may_not_carry_timestamp_key(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode
+    ):
+        with pytest.raises(
+            InterfaceError,
+            match=rf"extra may not contain '{re.escape(wire_key)}'; set it via the {ts_field}",
+        ):
+            StatementProperties(extra={wire_key: "0"})
+
+
+class TestScanStartupSpecificOffsetsRejected:
+    """`specific-offsets` can't work as a statement option: Confluent Cloud stores the offsets but
+    never applies them (see the integration test
+    test_set_scan_startup_specific_offsets_is_stored_but_not_applied). So it is rejected at
+    construction, with or without offsets, pointing at the table hint that works."""
+
+    @pytest.mark.parametrize(
+        "mode", [ScanStartupMode.SPECIFIC_OFFSETS, "specific-offsets"], ids=["enum", "raw-str"]
+    )
+    def test_specific_offsets_mode_raises_pointing_at_hint(self, mode):
+        with pytest.raises(
+            InterfaceError,
+            match=r"scan_startup_mode='specific-offsets' doesn't take effect as a statement "
+            r"option.*use a table hint instead: /\*\+ OPTIONS\('scan\.startup\.mode'",
+        ):
+            StatementProperties(scan_startup_mode=mode)
+
+    def test_offsets_key_still_allowed_in_extra(self):
+        """No longer a typed field, so the raw key may go through `extra` again; it is ignored
+        server-side without the mode (and the mode is rejected above)."""
+        sp = StatementProperties(extra={"sql.tables.scan.startup.specific-offsets": "x"})
+        assert sp.to_properties_dict() == {"sql.tables.scan.startup.specific-offsets": "x"}
+
+
+# One StatementProperties per streaming-only (scan) field, each valid on its own.
+STREAMING_ONLY_FIELD_CASES = {
+    "scan_startup_mode": StatementProperties(scan_startup_mode=ScanStartupMode.LATEST_OFFSET),
+    "scan_startup_timestamp_millis": StatementProperties(
+        scan_startup_mode=ScanStartupMode.TIMESTAMP, scan_startup_timestamp_millis=1
+    ),
+    "scan_bounded_mode": StatementProperties(scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET),
+    "scan_bounded_timestamp_millis": StatementProperties(
+        scan_bounded_mode=ScanBoundedMode.TIMESTAMP, scan_bounded_timestamp_millis=1
+    ),
+}
+SNAPSHOT_MODES = [m for m in ExecutionMode if m.is_snapshot]
+STREAMING_MODES = [m for m in ExecutionMode if not m.is_snapshot]
+
+
+class TestStreamingOnlyFieldsOnSnapshot:
+    """A snapshot statement reads the whole table and Confluent Cloud silently ignores every scan
+    position, from statement options and table hints alike (see the integration test
+    test_scan_timestamp_cuts_streaming_scans_only). So the typed scan fields are refused for a
+    snapshot statement; a raw dict stays the unchecked escape hatch."""
+
+    @pytest.mark.parametrize("mode", SNAPSHOT_MODES, ids=str)
+    @pytest.mark.parametrize("field", list(STREAMING_ONLY_FIELD_CASES))
+    def test_snapshot_statement_rejects_each_scan_field(self, field, mode):
+        with pytest.raises(
+            InterfaceError,
+            match=rf"scan options are streaming-only, but a snapshot statement was given .*{field}",
+        ):
+            validate_properties_dict(STREAMING_ONLY_FIELD_CASES[field], mode)
+
+    @pytest.mark.parametrize("mode", STREAMING_MODES, ids=str)
+    @pytest.mark.parametrize("field", list(STREAMING_ONLY_FIELD_CASES))
+    def test_streaming_statement_accepts_each_scan_field(self, field, mode):
+        sp = STREAMING_ONLY_FIELD_CASES[field]
+        assert validate_properties_dict(sp, mode) == sp.to_properties_dict()
+
+    def test_message_names_every_set_field(self):
+        sp = StatementProperties(
+            scan_startup_mode=ScanStartupMode.EARLIEST_OFFSET,
+            scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
+        )
+        with pytest.raises(InterfaceError, match="given scan_startup_mode, scan_bounded_mode:"):
+            validate_properties_dict(sp, ExecutionMode.SNAPSHOT)
+
+    @pytest.mark.parametrize("mode", SNAPSHOT_MODES, ids=str)
+    def test_snapshot_statement_accepts_non_scan_fields(self, mode):
+        sp = StatementProperties(snapshot_write_mode=SnapshotWriteMode.FAST_WRITE)
+        assert validate_properties_dict(sp, mode) == {"sql.snapshot.write-mode": "fast-write"}
+
+    def test_no_execution_mode_skips_the_check(self):
+        sp = STREAMING_ONLY_FIELD_CASES["scan_startup_mode"]
+        assert validate_properties_dict(sp) == sp.to_properties_dict()
+
+    def test_raw_dict_is_not_checked(self):
+        raw = STREAMING_ONLY_FIELD_CASES["scan_bounded_mode"].to_properties_dict()
+        assert validate_properties_dict(raw, ExecutionMode.SNAPSHOT) == raw
 
 
 class TestDriverOwnedProperties:
@@ -385,4 +657,5 @@ def test_enums_are_reexported_from_package_root():
     assert confluent_sql.SnapshotWriteMode is SnapshotWriteMode
     assert confluent_sql.SnapshotMode is SnapshotMode
     assert confluent_sql.ScanStartupMode is ScanStartupMode
+    assert confluent_sql.ScanBoundedMode is ScanBoundedMode
     assert confluent_sql.StatementProperties is StatementProperties

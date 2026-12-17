@@ -205,13 +205,13 @@ class TestExecuteStatementProperties:
             ExecutionMode.SNAPSHOT,
             properties=StatementProperties(
                 snapshot_write_mode=SnapshotWriteMode.FAST_WRITE,
-                scan_startup_mode=ScanStartupMode.LATEST_OFFSET,
+                local_time_zone="UTC",
             ),
         )
 
         props = request_mock.call_args[1]["json"]["spec"]["properties"]
         assert props["sql.snapshot.write-mode"] == "fast-write"
-        assert props["sql.tables.scan.startup.mode"] == "latest-offset"
+        assert props["sql.local-time-zone"] == "UTC"
         # System overlay still applied on top of the downgraded dict.
         assert "sql.current-catalog" in props
         assert props["sql.snapshot.mode"] == "now"
@@ -248,6 +248,30 @@ class TestExecuteStatementProperties:
         assert "sql.snapshot.mode" not in props
         # But catalog should still be set
         assert "sql.current-catalog" in props
+
+    def test_snapshot_statement_rejects_scan_field_before_sending(
+        self, invalid_credential_connection, mocker
+    ):
+        """The execution mode reaches validation: a snapshot statement given a streaming-only
+        scan field raises without a request being sent."""
+        request_mock = self.install_request_mock(invalid_credential_connection, mocker)
+        with pytest.raises(InterfaceError, match="scan options are streaming-only"):
+            invalid_credential_connection._execute_statement(
+                "SELECT 1",
+                ExecutionMode.SNAPSHOT,
+                properties=StatementProperties(scan_startup_mode=ScanStartupMode.LATEST_OFFSET),
+            )
+        request_mock.assert_not_called()
+
+    def test_streaming_statement_sends_scan_field(self, invalid_credential_connection, mocker):
+        request_mock = self.install_request_mock(invalid_credential_connection, mocker)
+        invalid_credential_connection._execute_statement(
+            "SELECT 1",
+            ExecutionMode.STREAMING_QUERY,
+            properties=StatementProperties(scan_startup_mode=ScanStartupMode.LATEST_OFFSET),
+        )
+        props = request_mock.call_args[1]["json"]["spec"]["properties"]
+        assert props["sql.tables.scan.startup.mode"] == "latest-offset"
 
     @pytest.mark.parametrize(
         "reserved_property",
