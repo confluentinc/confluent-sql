@@ -1885,6 +1885,7 @@ class TestStreamingQueries:
                 cursor.close()
 
     @pytest.mark.slow
+    @pytest.mark.fetch_readiness
     def test_snapshot_bounded_append_only_query_ready_at_running(
         self,
         connection: Connection,
@@ -1951,6 +1952,7 @@ class TestStreamingQueries:
 
             statement = cursor.statement
             assert statement is not None
+            assert statement.sql_kind == "SELECT"
             assert statement.is_bounded
             assert statement.is_append_only
             assert statement.phase == Phase.RUNNING, (
