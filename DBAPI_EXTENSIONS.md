@@ -807,18 +807,20 @@ rtce = connection.get_rtce_api()   # used by every example below
 from confluent_sql import RtcePhase
 
 topic = rtce.enable("orders", description="Orders, for the lookup service")
-assert topic.phase is RtcePhase.ACTIVE   # blocked to ACTIVE by default
+if topic.phase is RtcePhase.DEGRADED:    # blocked until queryable: ACTIVE or DEGRADED
+    print(topic.status.error_message, topic.status.resolution)
 ```
 
 **Behavior notes:**
 
 - `description` is required (1 to 2048 characters); pass the model or table description.
-- Blocks until `ACTIVE` by default (`wait_for_active=True`, bounded by `timeout`, 300 seconds),
-  raising `OperationalError` on `FAILED` with the server's `error_message` and `resolution`. A
-  `DEGRADED` topic (still queryable, but data updates may be delayed) is not treated as settled; the
-  wait keeps polling for `ACTIVE`. Pass `wait_for_active=False` to return as soon as the create is
-  accepted (typically `PENDING`). A wait that times out names the last phase it saw and the server's
-  explanation of it, so a topic stuck in `DEGRADED` says so.
+- Blocks by default until the topic is queryable (`wait_for_queryable=True`, bounded by `timeout`,
+  300 seconds): `ACTIVE` *or* `DEGRADED` (`QUERYABLE_PHASES`), the same as `update()`. A `DEGRADED`
+  topic exists and can be queried, but its data updates may be delayed; check the returned topic's
+  `phase` (and its `status.error_message` / `resolution`) to tell the two apart. Raises
+  `OperationalError` on `FAILED` with the server's `error_message` and `resolution`. Pass
+  `wait_for_queryable=False` to return as soon as the create is accepted (typically `PENDING`). A
+  wait that times out names the last phase it saw and the server's explanation of it.
 - Raises `RtceTopicAlreadyExistsError` if already enabled (HTTP 409), `InterfaceError` for an invalid
   table name or description, or `ProgrammingError` if no credential is available or the cloud, region
   or cluster id can't be determined.
@@ -844,9 +846,9 @@ rtce.update("orders", description="Orders and returns")
 
 `description` is the only mutable field (`cloud`, `region` and the table name are fixed at
 creation). Blocks by default until the topic is queryable (`wait_for_queryable=True`, bounded by
-`timeout`): `ACTIVE` *or* `DEGRADED`, unlike `enable()`, which waits for `ACTIVE`. A degradation is
-about the data feed, which a description change neither causes nor fixes, so waiting it out would
-only time out an update that was applied. Pass `wait_for_queryable=False` to return as soon as the
+`timeout`): `ACTIVE` *or* `DEGRADED`, as `enable()` does. A degradation is about the data feed,
+which a description change neither causes nor fixes, so waiting it out would only time out an
+update that was applied. Pass `wait_for_queryable=False` to return as soon as the
 `PATCH` is accepted. Raises `RtceTopicNotFoundError` if not enabled.
 
 ### `disable()` — turn lightning tables off

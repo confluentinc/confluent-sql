@@ -58,7 +58,9 @@ class RtcePhase(ExtensibleEnum):
     """Lifecycle phase of an RTCE topic.
 
     The API marks this an extensible enum, so an unrecognized value parses to `UNKNOWN`.
-    `PROVISIONING` is deprecated (newer topics report `PENDING`) but still parsed.
+    The API spec marks `PROVISIONING` deprecated, but the live service still reports it: a create
+    answers `PENDING`, then reports `PROVISIONING` for most of the setup before ACTIVE. A wait
+    treats both as still in progress.
     """
 
     PENDING = "PENDING"
@@ -73,7 +75,7 @@ class RtcePhase(ExtensibleEnum):
 
 QUERYABLE_PHASES = (RtcePhase.ACTIVE, RtcePhase.DEGRADED)
 """The phases in which a lightning table can be queried (DEGRADED: data updates may be delayed).
-What `RtceApi.update(wait_for_queryable=True)` waits for."""
+What `RtceApi.enable` and `RtceApi.update` wait for (`wait_for_queryable=True`)."""
 
 
 @dataclass
@@ -241,14 +243,14 @@ class RtceApi(TableEnablementApi[RtceTopic]):
 
     `request` sends to the RTCE routes, authenticated for RTCE. The cloud and region are resolved
     (as for artifacts) on each `enable`, so a connection whose scope can't be determined still gets
-    its API and fails only when enabling needs it. A DEGRADED topic has not settled for `enable`
-    (the wait keeps polling for ACTIVE), but it has for `update`: a description change can't
-    repair a degradation, so waiting on one would only fail an update that succeeded.
+    its API and fails only when enabling needs it. Waits settle once the topic is queryable,
+    ACTIVE or DEGRADED: a degradation is about the data feed, which neither creating the topic nor
+    changing its description repairs, so waiting one out would only fail a call that succeeded.
     """
 
     RESOURCE_PATH = "/rtce/v1/rtce-topics"
     LABEL = "Lightning table"
-    READY_PHASE = RtcePhase.ACTIVE
+    SETTLED_PHASES = QUERYABLE_PHASES
     FAILED_PHASE = RtcePhase.FAILED
     NOT_FOUND_ERROR = RtceTopicNotFoundError
     ALREADY_EXISTS_ERROR = RtceTopicAlreadyExistsError
@@ -297,21 +299,23 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         table_name: str,
         *,
         description: str,
-        wait_for_active: bool = True,
+        wait_for_queryable: bool = True,
         timeout: float = 300,
     ) -> RtceTopic:
         """Enable lightning table (RTCE) support on the Kafka topic backing a Flink table.
 
         `POST /rtce/v1/rtce-topics`. Created asynchronously; by default this blocks until the
-        topic is ACTIVE (a DEGRADED topic keeps being polled).
+        topic is queryable: ACTIVE or DEGRADED (`QUERYABLE_PHASES`). A DEGRADED topic exists and
+        can be queried, but its data updates may be delayed; check the returned topic's `phase`
+        to tell the two apart.
 
         Args:
             table_name: The Flink table / Kafka topic name. Must start with a letter and contain
                 only letters, digits and underscores.
             description: Human-readable description, 1 to 2048 characters.
-            wait_for_active: If True (default), poll until ACTIVE, raising on FAILED. If False,
-                return as soon as the create is accepted (typically PENDING).
-            timeout: Maximum seconds to wait when wait_for_active is True.
+            wait_for_queryable: If True (default), poll until ACTIVE or DEGRADED, raising on
+                FAILED. If False, return as soon as the create is accepted (typically PENDING).
+            timeout: Maximum seconds to wait when wait_for_queryable is True.
 
         Raises:
             InterfaceError: If table_name or description is invalid.
@@ -331,7 +335,7 @@ class RtceApi(TableEnablementApi[RtceTopic]):
             environment_id=self._environment_id,
             kafka_cluster_id=self._resolve_kafka_cluster_id(),
         )
-        return self._post_enablement(table_name, payload, wait=wait_for_active, timeout=timeout)
+        return self._post_enablement(table_name, payload, wait=wait_for_queryable, timeout=timeout)
 
     def get(self, table_name: str) -> RtceTopic:
         """Read the current lightning table state for a table's topic.
@@ -359,10 +363,9 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         """Update an enabled lightning table's description (the only mutable field).
 
         `PATCH /rtce/v1/rtce-topics/{topic_name}`. By default this blocks until the topic is
-        queryable: ACTIVE or DEGRADED (`QUERYABLE_PHASES`). Unlike `enable`, which waits for
-        ACTIVE, DEGRADED counts as settled here: it is a property of the data feed that a
-        description change neither causes nor fixes, so waiting it out would only time out an
-        update that was applied.
+        queryable: ACTIVE or DEGRADED (`QUERYABLE_PHASES`), as `enable` does. A degradation is a
+        property of the data feed that a description change neither causes nor fixes, so waiting
+        it out would only time out an update that was applied.
 
         Args:
             table_name: The Flink table / Kafka topic name.
@@ -385,13 +388,7 @@ class RtceApi(TableEnablementApi[RtceTopic]):
             environment_id=self._environment_id,
             kafka_cluster_id=self._resolve_kafka_cluster_id(),
         )
-        return self._patch_enablement(
-            table_name,
-            payload,
-            wait=wait_for_queryable,
-            timeout=timeout,
-            settled_phases=QUERYABLE_PHASES,
-        )
+        return self._patch_enablement(table_name, payload, wait=wait_for_queryable, timeout=timeout)
 
     def disable(
         self,

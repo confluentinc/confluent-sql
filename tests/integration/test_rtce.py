@@ -33,12 +33,12 @@ import pytest
 
 from confluent_sql import (
     Connection,
-    RtcePhase,
     RtceTopicAlreadyExistsError,
     RtceTopicNotFoundError,
     connect,
     oauth_discard_login,
 )
+from confluent_sql.rtce import QUERYABLE_PHASES
 
 BASE_VARS = {
     "environment_id": "CONFLUENT_ENV_ID",
@@ -119,10 +119,10 @@ def test_route_authenticated(rtce_connection: Connection) -> None:
 def test_enable_update_disable_arc(rtce_connection: Connection, rtce_table_name: str) -> None:
     """create table -> enable -> get -> duplicate enable -> update -> disable -> get 404 -> drop.
 
-    "Green" is the control plane's own word (phase ACTIVE, description round-tripped), not a
-    lookup against the lightning table, which this driver does not query. The table is dropped
-    after confirmed RTCE removal: dropping it drops the backing topic, which would otherwise race
-    an active lightning table.
+    "Green" is the control plane's own word (a queryable phase, ACTIVE or DEGRADED, as the waits
+    promise; the description round-tripped), not a lookup against the lightning table, which this
+    driver does not query. The table is dropped after confirmed RTCE removal: dropping it drops the
+    backing topic, which would otherwise race an active lightning table.
     """
     conn, table = rtce_connection, rtce_table_name
     rtce = conn.get_rtce_api()
@@ -131,16 +131,16 @@ def test_enable_update_disable_arc(rtce_connection: Connection, rtce_table_name:
         # wait failing), and the table must not outlive the test.
         conn.execute_snapshot_ddl(f"CREATE TABLE `{table}` (id INT, description STRING)")
         topic = rtce.enable(table, description="confluent-sql integration test")
-        assert topic.phase is RtcePhase.ACTIVE
+        assert topic.phase in QUERYABLE_PHASES
         assert topic.spec.topic_name == table
 
-        assert rtce.get(table).phase is RtcePhase.ACTIVE
+        assert rtce.get(table).phase in QUERYABLE_PHASES
 
         with pytest.raises(RtceTopicAlreadyExistsError):
             rtce.enable(table, description="a duplicate")
 
         updated = rtce.update(table, description="updated by the integration test")
-        assert updated.phase is RtcePhase.ACTIVE
+        assert updated.phase in QUERYABLE_PHASES
         assert rtce.get(table).spec.description == "updated by the integration test"
 
         rtce.disable(table)  # blocks until gone
