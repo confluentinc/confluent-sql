@@ -12,6 +12,7 @@ from confluent_sql.statement_properties import (
     DRIVER_OWNED_PROPERTIES,
     Property,
     PropertyValue,
+    ScanBoundedMode,
     ScanStartupMode,
     SnapshotMode,
     SnapshotWriteMode,
@@ -60,6 +61,7 @@ class TestProperty:
             (Property.STATE_TTL, "sql.state-ttl"),
             (Property.LOCAL_TIME_ZONE, "sql.local-time-zone"),
             (Property.SCAN_STARTUP_MODE, "sql.tables.scan.startup.mode"),
+            (Property.SCAN_BOUNDED_MODE, "sql.tables.scan.bounded.mode"),
         ],
     )
     def test_property_member_pins_exact_wire_key(self, member, wire_key):
@@ -133,6 +135,32 @@ class TestScanStartupMode:
         assert "group-offsets" not in {member.value for member in ScanStartupMode}
 
 
+class TestScanBoundedMode:
+    """The scan.bounded.mode value enum -- Confluent's set, limited to what a SET can complete."""
+
+    @pytest.mark.parametrize(
+        ("member", "wire_value"),
+        [
+            (ScanBoundedMode.LATEST_OFFSET, "latest-offset"),
+            (ScanBoundedMode.TIMESTAMP, "timestamp"),
+            (ScanBoundedMode.UNBOUNDED, "unbounded"),
+        ],
+    )
+    def test_member_pins_exact_wire_value(self, member, wire_value):
+        """Each member's value and str-equality both equal the wire value exactly."""
+        assert member.value == wire_value
+        assert member == wire_value
+
+    def test_derives_from_property_value(self):
+        assert issubclass(ScanBoundedMode, PropertyValue)
+
+    @pytest.mark.parametrize("absent", ["group-offsets", "specific-offsets"])
+    def test_omits_values_a_set_option_cannot_complete(self, absent):
+        """No group-offsets (Apache Flink only) and no specific-offsets: there is no
+        sql.tables.scan.bounded.specific-offsets SET option to supply the offsets it needs."""
+        assert absent not in {member.value for member in ScanBoundedMode}
+
+
 class TestToFlinkDuration:
     """timedelta -> Flink Duration string: whole seconds as `s`, else `ms`, else raise."""
 
@@ -173,12 +201,14 @@ class TestStatementProperties:
             snapshot_write_mode=SnapshotWriteMode.FAST_WRITE,
             state_ttl=timedelta(hours=1),
             scan_startup_mode=ScanStartupMode.LATEST_OFFSET,
+            scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
             local_time_zone="America/Los_Angeles",
         )
         assert sp.to_properties_dict() == {
             "sql.snapshot.write-mode": "fast-write",
             "sql.state-ttl": "3600 s",
             "sql.tables.scan.startup.mode": "latest-offset",
+            "sql.tables.scan.bounded.mode": "latest-offset",
             "sql.local-time-zone": "America/Los_Angeles",
         }
 
@@ -198,9 +228,16 @@ class TestStatementProperties:
         result = StatementProperties(snapshot_write_mode="turbo-write").to_properties_dict()
         assert result == {"sql.snapshot.write-mode": "turbo-write"}
 
-    def test_scan_startup_bare_string_reaches_wire(self):
-        result = StatementProperties(scan_startup_mode="future-mode").to_properties_dict()
-        assert result == {"sql.tables.scan.startup.mode": "future-mode"}
+    @pytest.mark.parametrize(
+        ("kwargs", "wire_key"),
+        [
+            ({"scan_startup_mode": "future-mode"}, "sql.tables.scan.startup.mode"),
+            ({"scan_bounded_mode": "future-mode"}, "sql.tables.scan.bounded.mode"),
+        ],
+    )
+    def test_scan_mode_bare_string_reaches_wire(self, kwargs, wire_key):
+        result = StatementProperties(**kwargs).to_properties_dict()
+        assert result == {wire_key: "future-mode"}
 
     @pytest.mark.parametrize(
         ("kwargs", "wrong_type", "expected_type"),
@@ -219,6 +256,11 @@ class TestStatementProperties:
                 "SnapshotWriteMode",
             ),
             ({"scan_startup_mode": Property.SCAN_STARTUP_MODE}, "Property", "ScanStartupMode"),
+            (
+                {"scan_bounded_mode": ScanStartupMode.LATEST_OFFSET},
+                "ScanStartupMode",
+                "ScanBoundedMode",
+            ),
         ],
     )
     def test_wrong_enum_member_raises(self, kwargs, wrong_type, expected_type):
@@ -240,6 +282,8 @@ class TestStatementProperties:
         StatementProperties(snapshot_write_mode="anything-goes")
         StatementProperties(scan_startup_mode=ScanStartupMode.TIMESTAMP)
         StatementProperties(scan_startup_mode="anything-goes")
+        StatementProperties(scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET)
+        StatementProperties(scan_bounded_mode="anything-goes")
 
     def test_extra_colliding_with_set_field_raises(self):
         with pytest.raises(
@@ -255,6 +299,14 @@ class TestStatementProperties:
         the extra key is still rejected -- one spelling per property, always via the field."""
         with pytest.raises(InterfaceError, match=r"extra may not contain 'sql\.state-ttl'"):
             StatementProperties(extra={"sql.state-ttl": "3600 s"})
+
+    def test_extra_may_not_carry_scan_bounded_mode(self):
+        with pytest.raises(
+            InterfaceError,
+            match=r"extra may not contain 'sql\.tables\.scan\.bounded\.mode'; "
+            r"set it via the scan_bounded_mode field instead",
+        ):
+            StatementProperties(extra={"sql.tables.scan.bounded.mode": "latest-offset"})
 
     def test_extra_collision_detected_when_keyed_by_enum_member(self):
         """A Property member used as an extra key collides just like its raw string would."""
@@ -275,6 +327,11 @@ class TestStatementProperties:
                 {"scan_startup_mode": 5},
                 "scan_startup_mode",
                 "a ScanStartupMode, a raw str, or None",
+            ),
+            (
+                {"scan_bounded_mode": 5},
+                "scan_bounded_mode",
+                "a ScanBoundedMode, a raw str, or None",
             ),
         ],
     )
@@ -385,4 +442,5 @@ def test_enums_are_reexported_from_package_root():
     assert confluent_sql.SnapshotWriteMode is SnapshotWriteMode
     assert confluent_sql.SnapshotMode is SnapshotMode
     assert confluent_sql.ScanStartupMode is ScanStartupMode
+    assert confluent_sql.ScanBoundedMode is ScanBoundedMode
     assert confluent_sql.StatementProperties is StatementProperties

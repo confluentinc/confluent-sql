@@ -108,6 +108,24 @@ class ScanStartupMode(PropertyValue):
     SPECIFIC_OFFSETS = "specific-offsets"
 
 
+class ScanBoundedMode(PropertyValue):
+    """Values for `Property.SCAN_BOUNDED_MODE` -- where Confluent-native table scans end.
+
+    Setting any mode but `unbounded` makes a streaming statement's table scans finite: e.g.
+    `latest-offset` reads up to each partition's latest offset as of the start of consumption,
+    then the statement can finish. `timestamp` requires `sql.tables.scan.bounded.timestamp-millis`
+    as well (not modeled here; pass it via `extra`).
+
+    Confluent tables also accept `specific-offsets` per table, but the SET options have no
+    `sql.tables.scan.bounded.specific-offsets` companion to name those offsets, so it is not
+    offered here; a raw str remains possible on the field.
+    """
+
+    LATEST_OFFSET = "latest-offset"
+    TIMESTAMP = "timestamp"
+    UNBOUNDED = "unbounded"
+
+
 def _to_flink_duration(delta: timedelta) -> str:
     """Render a `timedelta` to a Flink `Duration` string, e.g. `timedelta(hours=1)` -> `"3600 s"`.
 
@@ -160,6 +178,12 @@ class StatementProperties:
     `scan.startup.mode` for Confluent-native tables in newly created queries. Not applied to a table
     that already uses a non-default value."""
 
+    scan_bounded_mode: ScanBoundedMode | str | None = None
+    """`sql.tables.scan.bounded.mode` (server default: the table's own, normally unbounded):
+    overwrites `scan.bounded.mode` for Confluent-native tables in newly created queries, making a
+    streaming statement's scans finite. Not applied to a table that already uses a non-default
+    value."""
+
     local_time_zone: str | None = None
     """`sql.local-time-zone` (server default `"UTC"`): the time zone used when converting
     `TIMESTAMP_LTZ` to types without a zone (`TIMESTAMP`, `TIME`, or `STRING`). A TZDB id like
@@ -175,6 +199,7 @@ class StatementProperties:
         Property.SNAPSHOT_WRITE_MODE: "snapshot_write_mode",
         Property.STATE_TTL: "state_ttl",
         Property.SCAN_STARTUP_MODE: "scan_startup_mode",
+        Property.SCAN_BOUNDED_MODE: "scan_bounded_mode",
         Property.LOCAL_TIME_ZONE: "local_time_zone",
     }
     """Every property this class models as a typed field, mapped to that field's name -- the source
@@ -183,6 +208,7 @@ class StatementProperties:
     def __post_init__(self) -> None:
         self._reject_wrong_enum("snapshot_write_mode", self.snapshot_write_mode, SnapshotWriteMode)
         self._reject_wrong_enum("scan_startup_mode", self.scan_startup_mode, ScanStartupMode)
+        self._reject_wrong_enum("scan_bounded_mode", self.scan_bounded_mode, ScanBoundedMode)
         self._reject_wrong_field_types()
         self._reject_extra_collisions()
         # Snapshot extra into a read-only mapping so the collision check above can't be voided by
@@ -219,6 +245,12 @@ class StatementProperties:
             str,
             "a ScanStartupMode, a raw str, or None",
         )
+        self._reject_wrong_type(
+            "scan_bounded_mode",
+            self.scan_bounded_mode,
+            str,
+            "a ScanBoundedMode, a raw str, or None",
+        )
         self._reject_wrong_type("state_ttl", self.state_ttl, timedelta, "a timedelta or None")
         self._reject_wrong_type("local_time_zone", self.local_time_zone, str, "a str or None")
         if not isinstance(self.extra, Mapping):
@@ -254,6 +286,8 @@ class StatementProperties:
             props[Property.STATE_TTL] = _to_flink_duration(self.state_ttl)
         if self.scan_startup_mode is not None:
             props[Property.SCAN_STARTUP_MODE] = self.scan_startup_mode
+        if self.scan_bounded_mode is not None:
+            props[Property.SCAN_BOUNDED_MODE] = self.scan_bounded_mode
         if self.local_time_zone is not None:
             props[Property.LOCAL_TIME_ZONE] = self.local_time_zone
         return props
