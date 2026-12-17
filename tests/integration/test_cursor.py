@@ -416,14 +416,14 @@ class TestCursor:
             )
 
         cursor = connection.cursor(mode=mode)
-        sent: StatementProperties | PropertiesDict = properties
-        if mode.is_snapshot:
-            with pytest.raises(InterfaceError, match="scan options are streaming-only"):
-                cursor.execute(f"SELECT id FROM {table}", timeout=120, properties=properties)
-            with pytest.raises(InterfaceError, match="No statement has been executed yet"):
-                _ = cursor.statement  # refused before submission
-            sent = properties.to_properties_dict()
         try:
+            sent: StatementProperties | PropertiesDict = properties
+            if mode.is_snapshot:
+                with pytest.raises(InterfaceError, match="scan options are streaming-only"):
+                    cursor.execute(f"SELECT id FROM {table}", timeout=120, properties=properties)
+                with pytest.raises(InterfaceError, match="No statement has been executed yet"):
+                    _ = cursor.statement  # refused before submission
+                sent = properties.to_properties_dict()
             cursor.execute(f"SELECT id FROM {table}", timeout=120, properties=sent)
             statement = cursor.statement
             assert statement is not None
@@ -507,6 +507,7 @@ class TestCursor:
             cursor.delete_statement()
             cursor.close()
 
+    @pytest.mark.slow
     def test_raw_scan_bounded_timestamp_without_timestamp_mode_is_ignored(
         self, populated_table_connection: Connection, test_table_name: str
     ):

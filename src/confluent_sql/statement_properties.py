@@ -166,6 +166,12 @@ def _to_flink_duration(delta: timedelta) -> str:
     return f"{total_ms} ms"
 
 
+def _is_mode(value: object, wanted: str) -> bool:
+    """Whether a scan mode field's value (enum member or raw str) is `wanted`. Flink matches enum
+    option values case-insensitively, so a raw "TIMESTAMP" is the `timestamp` mode too."""
+    return isinstance(value, str) and value.lower() == wanted
+
+
 @dataclass(frozen=True, kw_only=True)
 class StatementProperties:
     """Typed, validated view over a curated subset of Flink SET options.
@@ -329,7 +335,7 @@ class StatementProperties:
     def _reject_unusable_startup_mode(self) -> None:
         """`specific-offsets` can't work as a statement option (see ScanStartupMode), so fail here,
         before submission, pointing at the table hint that does work."""
-        if self.scan_startup_mode == "specific-offsets":
+        if _is_mode(self.scan_startup_mode, ScanStartupMode.SPECIFIC_OFFSETS):
             raise InterfaceError(
                 "scan_startup_mode='specific-offsets' doesn't take effect as a statement option "
                 "(Confluent Cloud never applies sql.tables.scan.startup.specific-offsets); use a "
@@ -341,10 +347,11 @@ class StatementProperties:
         self, mode_field: str, mode_value: str, payload_field: str
     ) -> None:
         """A scan mode value that needs a payload, and that payload's field, require each other.
-        Compares by wire string, so the enum member and the raw str behave the same."""
+        Compares by wire string, case-insensitively as Flink does, so the enum member and a raw
+        str in any case behave the same."""
         mode = getattr(self, mode_field)
         payload = getattr(self, payload_field)
-        is_that_mode = mode == mode_value
+        is_that_mode = _is_mode(mode, mode_value)
         if is_that_mode and payload is None:
             raise InterfaceError(f"{mode_field}='{mode_value}' requires {payload_field}")
         if payload is not None and not is_that_mode:
@@ -404,7 +411,8 @@ class StatementProperties:
 
 def validate_properties_dict(
     properties: PropertiesDict | StatementProperties | None,
-    execution_mode: ExecutionMode | None = None,
+    *,
+    execution_mode: ExecutionMode,
 ) -> PropertiesDict:
     """Normalize and validate a caller-supplied `properties` argument into a fresh wire dict.
 
@@ -413,9 +421,10 @@ def validate_properties_dict(
     value is `str | int | bool`, and no key is in `DRIVER_OWNED_PROPERTIES` -- those are stamped by
     the driver's own connection/execution overlay and are not a caller knob.
 
-    Given the `execution_mode` the statement will run in, a `StatementProperties` with any
-    streaming-only (scan) field set is also rejected for a snapshot statement, which would silently
-    ignore it. A raw dict is not checked for this: it stays the unchecked escape hatch.
+    A `StatementProperties` with any streaming-only (scan) field set is also rejected when
+    `execution_mode` is a snapshot one, which would silently ignore it. `execution_mode` is
+    required and keyword-only so no caller can skip that check by omission. A raw dict is not
+    checked for this: it stays the unchecked escape hatch.
 
     Always returns a dict distinct from any dict the caller passed in, so a subsequent overlay step
     can add keys without mutating caller state.
@@ -438,8 +447,7 @@ def validate_properties_dict(
     # contrast, is the caller's own object and must be copied before we or the overlay step touch
     # it.
     if downgraded_from_statement_properties := isinstance(properties, StatementProperties):
-        if execution_mode is not None:
-            properties._reject_streaming_only_fields_in(execution_mode)
+        properties._reject_streaming_only_fields_in(execution_mode)
         properties = properties.to_properties_dict()
 
     for key, value in properties.items():

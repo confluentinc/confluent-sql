@@ -499,6 +499,29 @@ class TestScanTimestampFields:
             StatementProperties(extra={wire_key: "0"})
 
 
+class TestRawModeStringsAreCaseInsensitive:
+    """Flink matches enum option values case-insensitively, so a raw mode string in any case must
+    get the same pairing and refusal checks as the lowercase one."""
+
+    def test_uppercase_timestamp_mode_still_requires_timestamp(self):
+        with pytest.raises(InterfaceError, match="requires scan_startup_timestamp_millis"):
+            StatementProperties(scan_startup_mode="TIMESTAMP")
+
+    def test_uppercase_timestamp_mode_accepts_its_timestamp(self):
+        sp = StatementProperties(scan_bounded_mode="TIMESTAMP", scan_bounded_timestamp_millis=1)
+        assert sp.to_properties_dict()["sql.tables.scan.bounded.timestamp-millis"] == "1"
+
+    def test_timestamp_without_mixed_case_timestamp_mode_is_still_refused(self):
+        with pytest.raises(InterfaceError, match="requires scan_startup_mode='timestamp'"):
+            StatementProperties(
+                scan_startup_mode="Earliest-Offset", scan_startup_timestamp_millis=1
+            )
+
+    def test_mixed_case_specific_offsets_is_refused(self):
+        with pytest.raises(InterfaceError, match="use a table hint instead"):
+            StatementProperties(scan_startup_mode="Specific-Offsets")
+
+
 class TestScanStartupSpecificOffsetsRejected:
     """`specific-offsets` can't work as a statement option: Confluent Cloud stores the offsets but
     never applies them (see the integration test
@@ -551,13 +574,13 @@ class TestStreamingOnlyFieldsOnSnapshot:
             InterfaceError,
             match=rf"scan options are streaming-only, but a snapshot statement was given .*{field}",
         ):
-            validate_properties_dict(STREAMING_ONLY_FIELD_CASES[field], mode)
+            validate_properties_dict(STREAMING_ONLY_FIELD_CASES[field], execution_mode=mode)
 
     @pytest.mark.parametrize("mode", STREAMING_MODES, ids=str)
     @pytest.mark.parametrize("field", list(STREAMING_ONLY_FIELD_CASES))
     def test_streaming_statement_accepts_each_scan_field(self, field, mode):
         sp = STREAMING_ONLY_FIELD_CASES[field]
-        assert validate_properties_dict(sp, mode) == sp.to_properties_dict()
+        assert validate_properties_dict(sp, execution_mode=mode) == sp.to_properties_dict()
 
     def test_message_names_every_set_field(self):
         sp = StatementProperties(
@@ -565,20 +588,26 @@ class TestStreamingOnlyFieldsOnSnapshot:
             scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
         )
         with pytest.raises(InterfaceError, match="given scan_startup_mode, scan_bounded_mode:"):
-            validate_properties_dict(sp, ExecutionMode.SNAPSHOT)
+            validate_properties_dict(sp, execution_mode=ExecutionMode.SNAPSHOT)
 
     @pytest.mark.parametrize("mode", SNAPSHOT_MODES, ids=str)
     def test_snapshot_statement_accepts_non_scan_fields(self, mode):
         sp = StatementProperties(snapshot_write_mode=SnapshotWriteMode.FAST_WRITE)
-        assert validate_properties_dict(sp, mode) == {"sql.snapshot.write-mode": "fast-write"}
+        assert validate_properties_dict(sp, execution_mode=mode) == {
+            "sql.snapshot.write-mode": "fast-write"
+        }
 
-    def test_no_execution_mode_skips_the_check(self):
+    def test_execution_mode_is_required_keyword(self):
+        """Required and keyword-only, so no call site can skip the check by omission."""
         sp = STREAMING_ONLY_FIELD_CASES["scan_startup_mode"]
-        assert validate_properties_dict(sp) == sp.to_properties_dict()
+        with pytest.raises(TypeError):
+            validate_properties_dict(sp)  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            validate_properties_dict(sp, ExecutionMode.SNAPSHOT)  # type: ignore[misc]
 
     def test_raw_dict_is_not_checked(self):
         raw = STREAMING_ONLY_FIELD_CASES["scan_bounded_mode"].to_properties_dict()
-        assert validate_properties_dict(raw, ExecutionMode.SNAPSHOT) == raw
+        assert validate_properties_dict(raw, execution_mode=ExecutionMode.SNAPSHOT) == raw
 
 
 class TestDriverOwnedProperties:
@@ -589,23 +618,29 @@ class TestDriverOwnedProperties:
         assert expected == DRIVER_OWNED_PROPERTIES
 
 
+ANY_MODE = ExecutionMode.STREAMING_QUERY
+"""For shape checks that don't depend on the execution mode."""
+
+
 class TestValidatePropertiesDict:
     """Normalization + validation of a caller-supplied `properties` argument (#166): downgrades a
     `StatementProperties`, treats `None` as empty, and otherwise enforces the same dict/key/value
     shape and driver-owned-key rejection `Connection._build_statement_properties` used to inline."""
 
     def test_none_becomes_empty_dict(self):
-        assert validate_properties_dict(None) == {}
+        assert validate_properties_dict(None, execution_mode=ANY_MODE) == {}
 
     def test_statement_properties_is_downgraded(self):
         sp = StatementProperties(snapshot_write_mode=SnapshotWriteMode.FAST_WRITE)
-        assert validate_properties_dict(sp) == {"sql.snapshot.write-mode": "fast-write"}
+        assert validate_properties_dict(sp, execution_mode=ANY_MODE) == {
+            "sql.snapshot.write-mode": "fast-write"
+        }
 
     def test_plain_dict_passes_through_by_value(self):
         """The returned dict is a distinct object from the caller's, so a subsequent overlay step
         can add keys without mutating the caller's own dict."""
         source: dict = {"custom-prop": "value"}
-        result = validate_properties_dict(source)
+        result = validate_properties_dict(source, execution_mode=ANY_MODE)
         assert result == source
         assert result is not source
         result["another-prop"] = "other-value"
@@ -615,11 +650,11 @@ class TestValidatePropertiesDict:
         with pytest.raises(
             InterfaceError, match="properties must be a dict or StatementProperties, got str"
         ):
-            validate_properties_dict("not-a-dict")  # type: ignore[arg-type]
+            validate_properties_dict("not-a-dict", execution_mode=ANY_MODE)  # type: ignore[arg-type]
 
     def test_rejects_non_string_key(self):
         with pytest.raises(InterfaceError, match="properties keys must be strings, got int"):
-            validate_properties_dict({123: "value"})  # type: ignore[dict-item]
+            validate_properties_dict({123: "value"}, execution_mode=ANY_MODE)  # type: ignore[dict-item]
 
     @pytest.mark.parametrize(
         "invalid_value",
@@ -627,7 +662,7 @@ class TestValidatePropertiesDict:
     )
     def test_rejects_invalid_value_type(self, invalid_value):
         with pytest.raises(InterfaceError, match="properties values must be str, int, or bool"):
-            validate_properties_dict({"key": invalid_value})
+            validate_properties_dict({"key": invalid_value}, execution_mode=ANY_MODE)
 
     @pytest.mark.parametrize(
         ("key", "wire_key"),
@@ -641,13 +676,15 @@ class TestValidatePropertiesDict:
         """A driver-owned key is rejected whether supplied as a raw string or a `Property`
         member."""
         with pytest.raises(InterfaceError, match=f"'{wire_key}' is a reserved system property"):
-            validate_properties_dict({key: "user-value"})
+            validate_properties_dict({key: "user-value"}, execution_mode=ANY_MODE)
 
     def test_rejects_driver_owned_key_smuggled_through_statement_properties_extra(self):
         with pytest.raises(
             InterfaceError, match="'sql.snapshot.mode' is a reserved system property"
         ):
-            validate_properties_dict(StatementProperties(extra={"sql.snapshot.mode": "off"}))
+            validate_properties_dict(
+                StatementProperties(extra={"sql.snapshot.mode": "off"}), execution_mode=ANY_MODE
+            )
 
 
 def test_enums_are_reexported_from_package_root():
