@@ -130,7 +130,7 @@ class TestInference:
 
     def test_artifact_scope_uses_inferred_values(self, cmk: FakeCmk) -> None:
         api = _connect().get_artifacts_api()
-        assert api._scope() == CloudScope("AWS", "us-east-2")
+        assert api.cloud_scope() == CloudScope("AWS", "us-east-2")
 
     def test_seeded_cluster_id_uses_get_by_id_and_needs_no_database(self, cmk: FakeCmk) -> None:
         conn = _connect(database="", database_kafka_cluster_id="lkc-1")
@@ -228,7 +228,7 @@ class TestPrecedence:
             cloud_provider="gcp",
             cloud_region="eu-west-1",
         )
-        assert conn.get_artifacts_api()._scope() == CloudScope("GCP", "eu-west-1")
+        assert conn.get_artifacts_api().cloud_scope() == CloudScope("GCP", "eu-west-1")
         assert cmk.calls == []
 
 

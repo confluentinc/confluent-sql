@@ -28,7 +28,7 @@ from .exceptions import (
 )
 from .service_client import Requester
 from .table_enablement import TableEnablementApi
-from .transport import resolve_cloud_scope
+from .transport import CloudScope, resolve_cloud_scope
 from .types import StrAnyDict
 from .utils import ExtensibleEnum
 
@@ -280,6 +280,18 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         status = enablement.status
         return " ".join(p for p in (status.error_message, status.resolution) if p)
 
+    def cloud_scope(self) -> CloudScope:
+        """The cloud and region `enable` will address: `cloud_provider`/`cloud_region` if both are
+        known (supplied or inferred), else parsed from a standard Flink endpoint. Makes no request,
+        so a caller can check up front that `enable` will be able to resolve it.
+
+        Raises:
+            ProgrammingError: If neither source yields both (the same error `enable` raises).
+        """
+        return resolve_cloud_scope(
+            self._cloud_provider, self._cloud_region, self._endpoint, subject="Lightning tables"
+        )
+
     def enable(
         self,
         table_name: str,
@@ -310,9 +322,7 @@ class RtceApi(TableEnablementApi[RtceTopic]):
         """
         validate_table_name(table_name)
         validate_description(description)
-        scope = resolve_cloud_scope(
-            self._cloud_provider, self._cloud_region, self._endpoint, subject="Lightning tables"
-        )
+        scope = self.cloud_scope()
         payload = build_create_payload(
             topic_name=table_name,
             description=description,
