@@ -11,6 +11,7 @@ from confluent_sql import (
     Connection,
     Cursor,
     InterfaceError,
+    ScanBoundedMode,
     StatementDeletedError,
     StatementProperties,
 )
@@ -23,6 +24,10 @@ logger = logging.getLogger(__name__)
 """A one column very fast to complete query."""
 SINGLE_COLUMN_QUERY = "SELECT 42 as answer FROM `INFORMATION_SCHEMA`.`TABLES`"
 # (Queries against INFORMATION_SCHEMA execute very quickly)
+
+BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS = 120
+"""How long a scan_bounded_mode-bounded streaming SELECT over the fixture table gets to reach
+COMPLETED after its rows are read. Generous for the cold compute-pool start (#227)."""
 
 
 class TestCursor:
@@ -196,6 +201,72 @@ class TestCursor:
         # Verify we can fetch results
         row = cursor.fetchone()
         assert row is not None  # Test table is populated
+
+    @pytest.mark.slow
+    def test_scan_bounded_mode_makes_streaming_scan_finite(
+        self,
+        populated_table_connection: Connection,
+        test_table_name: str,
+        populated_table_rowcount: int,
+    ):
+        """StatementProperties.scan_bounded_mode=LATEST_OFFSET bounds a streaming table scan (#357).
+
+        The same streaming SELECT without the property is unbounded: see
+        test_streaming_append_only_cursor, which asserts `is_bounded is False` over this table.
+        With it, the server echoes the property back, reports the statement bounded, a streaming
+        fetchall() (refused for an unbounded statement) returns exactly the fixture's rows, and the
+        statement runs to COMPLETED on its own.
+        """
+        cursor = populated_table_connection.streaming_cursor()
+        try:
+            cursor.execute(
+                f"SELECT c1 FROM {test_table_name}",
+                properties=StatementProperties(scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET),
+            )
+            statement = cursor.statement
+            assert statement is not None
+            assert statement.properties["sql.tables.scan.bounded.mode"] == "latest-offset"
+            assert statement.is_bounded is True
+            assert statement.is_append_only is True
+
+            rows = cursor.fetchall()
+            values = sorted(row[0] for row in rows)  # type: ignore[index]
+            assert values == list(range(1, populated_table_rowcount + 1))
+
+            def completed(_ctx) -> Statement | None:
+                refreshed = populated_table_connection.get_statement(statement.name)
+                if refreshed.phase is Phase.FAILED:
+                    raise OperationalError(f"bounded scan FAILED: {refreshed.status.get('detail')}")
+                return refreshed if refreshed.phase is Phase.COMPLETED else None
+
+            poll_until(
+                completed,
+                timeout=BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS,
+                on_timeout=lambda: OperationalError(
+                    f"bounded streaming scan {statement.name} not COMPLETED within "
+                    f"{BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS}s"
+                ),
+            )
+        finally:
+            # Reap it either way before the session-scoped table fixture drops the table.
+            cursor.delete_statement()
+            cursor.close()
+
+    def test_scan_bounded_mode_specific_offsets_is_rejected(self, connection: Connection):
+        """`specific-offsets` is valid in a table's own scan.bounded.mode, but the server rejects
+        it as the statement option, which is why ScanBoundedMode leaves it out (#357). Submission
+        fails, so this never waits on a compute pool."""
+        with (
+            connection.closing_streaming_cursor() as cursor,
+            pytest.raises(
+                OperationalError,
+                match=r"Invalid value for option 'sql\.tables\.scan\.bounded\.mode'",
+            ),
+        ):
+            cursor.execute(
+                SINGLE_COLUMN_QUERY,
+                properties=StatementProperties(scan_bounded_mode="specific-offsets"),
+            )
 
     def test_local_time_zone_shifts_naive_timestamp(self, connection: Connection):
         """StatementProperties.local_time_zone changes how a naive TIMESTAMP is rendered.

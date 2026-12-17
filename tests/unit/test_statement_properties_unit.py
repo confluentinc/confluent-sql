@@ -155,9 +155,10 @@ class TestScanBoundedMode:
         assert issubclass(ScanBoundedMode, PropertyValue)
 
     @pytest.mark.parametrize("absent", ["group-offsets", "specific-offsets"])
-    def test_omits_values_a_set_option_cannot_complete(self, absent):
-        """No group-offsets (Apache Flink only) and no specific-offsets: there is no
-        sql.tables.scan.bounded.specific-offsets SET option to supply the offsets it needs."""
+    def test_omits_values_the_statement_option_rejects(self, absent):
+        """No group-offsets (Apache Flink only), and no specific-offsets: valid in a table's own
+        scan.bounded.mode, but the server rejects it as a statement option (see the integration
+        test test_scan_bounded_mode_specific_offsets_is_rejected)."""
         assert absent not in {member.value for member in ScanBoundedMode}
 
 

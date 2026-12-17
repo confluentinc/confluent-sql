@@ -116,9 +116,9 @@ class ScanBoundedMode(PropertyValue):
     then the statement can finish. `timestamp` requires `sql.tables.scan.bounded.timestamp-millis`
     as well (not modeled here; pass it via `extra`).
 
-    Confluent tables also accept `specific-offsets` per table, but the SET options have no
-    `sql.tables.scan.bounded.specific-offsets` companion to name those offsets, so it is not
-    offered here; a raw str remains possible on the field.
+    A table's own `scan.bounded.mode` also accepts `specific-offsets`, but as a statement option
+    it is rejected at submission ("Invalid value for option 'sql.tables.scan.bounded.mode'"), so
+    it is not offered here.
     """
 
     LATEST_OFFSET = "latest-offset"
