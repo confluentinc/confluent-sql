@@ -9,6 +9,7 @@ import pytest
 
 import confluent_sql
 from confluent_sql import InterfaceError
+from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.statement_properties import (
     DRIVER_OWNED_PROPERTIES,
     Property,
@@ -498,123 +499,86 @@ class TestScanTimestampFields:
             StatementProperties(extra={wire_key: "0"})
 
 
-SPECIFIC = ScanStartupMode.SPECIFIC_OFFSETS
-
-
-class TestScanStartupSpecificOffsets:
-    """scan_startup_specific_offsets: partition -> offset pairs (or a raw str), valid only with,
-    and required by, scan_startup_mode='specific-offsets'."""
+class TestScanStartupSpecificOffsetsRejected:
+    """`specific-offsets` can't work as a statement option: Confluent Cloud stores the offsets but
+    never applies them (see the integration test
+    test_set_scan_startup_specific_offsets_is_stored_but_not_applied). So it is rejected at
+    construction, with or without offsets, pointing at the table hint that works."""
 
     @pytest.mark.parametrize(
-        ("offsets", "wire"),
-        [
-            pytest.param({0: 42}, "partition:0,offset:42", id="one"),
-            pytest.param(
-                {1: 300, 0: 42}, "partition:0,offset:42;partition:1,offset:300", id="sorted"
-            ),
-            pytest.param("partition:5,offset:1", "partition:5,offset:1", id="raw-str"),
-            # Caveat emptor: a raw str is not parsed.
-            pytest.param("nonsense", "nonsense", id="raw-str-unchecked"),
-        ],
+        "mode", [ScanStartupMode.SPECIFIC_OFFSETS, "specific-offsets"], ids=["enum", "raw-str"]
     )
-    def test_renders_wire_form(self, offsets, wire):
-        sp = StatementProperties(scan_startup_mode=SPECIFIC, scan_startup_specific_offsets=offsets)
-        assert sp.to_properties_dict() == {
-            "sql.tables.scan.startup.mode": "specific-offsets",
-            "sql.tables.scan.startup.specific-offsets": wire,
-        }
-
-    def test_raw_str_mode_accepts_offsets(self):
-        sp = StatementProperties(
-            scan_startup_mode="specific-offsets", scan_startup_specific_offsets={0: 1}
-        )
-        assert sp.to_properties_dict()["sql.tables.scan.startup.specific-offsets"] == (
-            "partition:0,offset:1"
-        )
-
-    @pytest.mark.parametrize("mode", [SPECIFIC, "specific-offsets"], ids=["enum", "raw-str"])
-    def test_mode_requires_offsets(self, mode):
+    def test_specific_offsets_mode_raises_pointing_at_hint(self, mode):
         with pytest.raises(
             InterfaceError,
-            match=r"scan_startup_mode='specific-offsets' requires scan_startup_specific_offsets",
+            match=r"scan_startup_mode='specific-offsets' doesn't take effect as a statement "
+            r"option.*use a table hint instead: /\*\+ OPTIONS\('scan\.startup\.mode'",
         ):
             StatementProperties(scan_startup_mode=mode)
 
-    @pytest.mark.parametrize(
-        ("kwargs", "got"),
-        [
-            pytest.param({}, "None", id="mode-unset"),
-            pytest.param(
-                {"scan_startup_mode": ScanStartupMode.EARLIEST_OFFSET},
-                "'earliest-offset'",
-                id="other-mode",
-            ),
-            # The confusable one: a timestamp start, fully specified, plus stray offsets.
-            pytest.param(
-                {
-                    "scan_startup_mode": ScanStartupMode.TIMESTAMP,
-                    "scan_startup_timestamp_millis": 0,
-                },
-                "'timestamp'",
-                id="timestamp-mode",
-            ),
-        ],
-    )
-    def test_offsets_require_mode(self, kwargs, got):
+    def test_offsets_key_still_allowed_in_extra(self):
+        """No longer a typed field, so the raw key may go through `extra` again; it is ignored
+        server-side without the mode (and the mode is rejected above)."""
+        sp = StatementProperties(extra={"sql.tables.scan.startup.specific-offsets": "x"})
+        assert sp.to_properties_dict() == {"sql.tables.scan.startup.specific-offsets": "x"}
+
+
+# One StatementProperties per streaming-only (scan) field, each valid on its own.
+STREAMING_ONLY_FIELD_CASES = {
+    "scan_startup_mode": StatementProperties(scan_startup_mode=ScanStartupMode.LATEST_OFFSET),
+    "scan_startup_timestamp_millis": StatementProperties(
+        scan_startup_mode=ScanStartupMode.TIMESTAMP, scan_startup_timestamp_millis=1
+    ),
+    "scan_bounded_mode": StatementProperties(scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET),
+    "scan_bounded_timestamp_millis": StatementProperties(
+        scan_bounded_mode=ScanBoundedMode.TIMESTAMP, scan_bounded_timestamp_millis=1
+    ),
+}
+SNAPSHOT_MODES = [m for m in ExecutionMode if m.is_snapshot]
+STREAMING_MODES = [m for m in ExecutionMode if not m.is_snapshot]
+
+
+class TestStreamingOnlyFieldsOnSnapshot:
+    """A snapshot statement reads the whole table and Confluent Cloud silently ignores every scan
+    position, from statement options and table hints alike (see the integration test
+    test_scan_timestamp_cuts_streaming_scans_only). So the typed scan fields are refused for a
+    snapshot statement; a raw dict stays the unchecked escape hatch."""
+
+    @pytest.mark.parametrize("mode", SNAPSHOT_MODES, ids=str)
+    @pytest.mark.parametrize("field", list(STREAMING_ONLY_FIELD_CASES))
+    def test_snapshot_statement_rejects_each_scan_field(self, field, mode):
         with pytest.raises(
             InterfaceError,
-            match=(
-                r"scan_startup_specific_offsets requires scan_startup_mode='specific-offsets', "
-                rf"got scan_startup_mode={got}"
-            ),
+            match=rf"scan options are streaming-only, but a snapshot statement was given .*{field}",
         ):
-            StatementProperties(scan_startup_specific_offsets={0: 1}, **kwargs)
+            validate_properties_dict(STREAMING_ONLY_FIELD_CASES[field], mode)
 
-    @pytest.mark.parametrize("bad", [[(0, 1)], 5, (0, 1)], ids=["list-of-pairs", "int", "tuple"])
-    def test_wrong_type_raises(self, bad):
-        with pytest.raises(
-            InterfaceError,
-            match=r"scan_startup_specific_offsets must be a mapping of partition to offset, "
-            rf"a raw str, or None, got {type(bad).__name__}",
-        ):
-            StatementProperties(scan_startup_mode=SPECIFIC, scan_startup_specific_offsets=bad)
+    @pytest.mark.parametrize("mode", STREAMING_MODES, ids=str)
+    @pytest.mark.parametrize("field", list(STREAMING_ONLY_FIELD_CASES))
+    def test_streaming_statement_accepts_each_scan_field(self, field, mode):
+        sp = STREAMING_ONLY_FIELD_CASES[field]
+        assert validate_properties_dict(sp, mode) == sp.to_properties_dict()
 
-    def test_empty_mapping_raises(self):
-        with pytest.raises(InterfaceError, match="must name at least one partition"):
-            StatementProperties(scan_startup_mode=SPECIFIC, scan_startup_specific_offsets={})
-
-    @pytest.mark.parametrize(
-        ("offsets", "what"),
-        [
-            pytest.param({-1: 0}, "partition", id="negative-partition"),
-            pytest.param({0: -1}, "offset", id="negative-offset"),
-            pytest.param({True: 0}, "partition", id="bool-partition"),
-            pytest.param({0: True}, "offset", id="bool-offset"),
-            pytest.param({"0": 0}, "partition", id="str-partition"),
-            pytest.param({0: 1.5}, "offset", id="float-offset"),
-        ],
-    )
-    def test_bad_partition_or_offset_raises(self, offsets, what):
-        with pytest.raises(InterfaceError, match=rf"{what}s must be non-negative ints"):
-            StatementProperties(scan_startup_mode=SPECIFIC, scan_startup_specific_offsets=offsets)
-
-    def test_mapping_is_copied_and_read_only(self):
-        source = {0: 1}
-        sp = StatementProperties(scan_startup_mode=SPECIFIC, scan_startup_specific_offsets=source)
-        source[1] = 2
-        assert sp.to_properties_dict()["sql.tables.scan.startup.specific-offsets"] == (
-            "partition:0,offset:1"
+    def test_message_names_every_set_field(self):
+        sp = StatementProperties(
+            scan_startup_mode=ScanStartupMode.EARLIEST_OFFSET,
+            scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
         )
-        with pytest.raises(TypeError):
-            sp.scan_startup_specific_offsets[1] = 2  # type: ignore[index]
+        with pytest.raises(InterfaceError, match="given scan_startup_mode, scan_bounded_mode:"):
+            validate_properties_dict(sp, ExecutionMode.SNAPSHOT)
 
-    def test_extra_may_not_carry_offsets_key(self):
-        with pytest.raises(
-            InterfaceError,
-            match=r"extra may not contain 'sql\.tables\.scan\.startup\.specific-offsets'; "
-            r"set it via the scan_startup_specific_offsets",
-        ):
-            StatementProperties(extra={"sql.tables.scan.startup.specific-offsets": "x"})
+    @pytest.mark.parametrize("mode", SNAPSHOT_MODES, ids=str)
+    def test_snapshot_statement_accepts_non_scan_fields(self, mode):
+        sp = StatementProperties(snapshot_write_mode=SnapshotWriteMode.FAST_WRITE)
+        assert validate_properties_dict(sp, mode) == {"sql.snapshot.write-mode": "fast-write"}
+
+    def test_no_execution_mode_skips_the_check(self):
+        sp = STREAMING_ONLY_FIELD_CASES["scan_startup_mode"]
+        assert validate_properties_dict(sp) == sp.to_properties_dict()
+
+    def test_raw_dict_is_not_checked(self):
+        raw = STREAMING_ONLY_FIELD_CASES["scan_bounded_mode"].to_properties_dict()
+        assert validate_properties_dict(raw, ExecutionMode.SNAPSHOT) == raw
 
 
 class TestDriverOwnedProperties:

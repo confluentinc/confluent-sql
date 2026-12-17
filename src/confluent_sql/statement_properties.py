@@ -23,6 +23,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar
 
 from .exceptions import InterfaceError
+from .execution_mode import ExecutionMode
 
 if TYPE_CHECKING:
     # Imported for annotations only: types.py imports the enums below, so a runtime import here
@@ -98,7 +99,10 @@ class ScanStartupMode(PropertyValue):
     This is Confluent's set, which is deliberately *not* Apache Flink's: Flink additionally offers
     `group-offsets` and defaults to it, whereas Confluent omits it and defaults to
     `earliest-offset`. `timestamp` requires `StatementProperties.scan_startup_timestamp_millis`
-    as well, and `specific-offsets` requires `StatementProperties.scan_startup_specific_offsets`.
+    as well. `specific-offsets` works only in a table's own options or a table hint such as
+    `/*+ OPTIONS('scan.startup.mode'='specific-offsets', 'scan.startup.specific-offsets'='...') */`:
+    as statement options, Confluent Cloud stores `sql.tables.scan.startup.specific-offsets` but
+    never applies it, and the statement fails at submission. So `StatementProperties` rejects it.
     """
 
     EARLIEST_OFFSET = "earliest-offset"
@@ -144,15 +148,6 @@ def _to_epoch_millis(moment: EpochMillisLike) -> str:
     return str(moment)
 
 
-def _to_specific_offsets(offsets: Mapping[int, int] | str) -> str:
-    """Render partition -> offset pairs to the wire form
-    `partition:0,offset:42;partition:1,offset:300`, in partition order. A str passes through
-    unchecked: caveat emptor."""
-    if isinstance(offsets, str):
-        return offsets
-    return ";".join(f"partition:{p},offset:{o}" for p, o in sorted(offsets.items()))
-
-
 def _to_flink_duration(delta: timedelta) -> str:
     """Render a `timedelta` to a Flink `Duration` string, e.g. `timedelta(hours=1)` -> `"3600 s"`.
 
@@ -186,6 +181,10 @@ class StatementProperties:
     `extra`. A `PropertyValue` from the *wrong* property (e.g. a `SnapshotMode` on
     `snapshot_write_mode`) is a category error and is rejected at construction.
 
+    The scan fields (`scan_startup_mode`, `scan_startup_timestamp_millis`, `scan_bounded_mode`,
+    `scan_bounded_timestamp_millis`) apply to streaming statements only. A snapshot statement reads
+    the whole table and silently ignores them, so executing one with any of them set raises.
+
     Field definitions and defaults track the Flink "Available SET options" reference:
     https://docs.confluent.io/cloud/current/flink/reference/statements/set.html#available-set-options
     """
@@ -203,30 +202,26 @@ class StatementProperties:
     scan_startup_mode: ScanStartupMode | str | None = None
     """`sql.tables.scan.startup.mode` (server default: the table's own): overwrites
     `scan.startup.mode` for Confluent-native tables in newly created queries. Not applied to a table
-    that already uses a non-default value."""
+    that already uses a non-default value. Streaming statements only: refused for a snapshot one,
+    which silently ignores it."""
 
     scan_startup_timestamp_millis: EpochMillisLike | None = None
     """`sql.tables.scan.startup.timestamp-millis`: where scans begin when `scan_startup_mode` is
     `timestamp`, and only then (each requires the other). A `datetime` (naive taken as UTC) or raw
     epoch milliseconds; rendered as epoch milliseconds. The check matters: Confluent Cloud accepts a
-    `timestamp` startup mode with no timestamp and silently reads from the beginning."""
-
-    scan_startup_specific_offsets: Mapping[int, int] | str | None = None
-    """`sql.tables.scan.startup.specific-offsets`: where scans begin, per partition, when
-    `scan_startup_mode` is `specific-offsets`, and only then (each requires the other). A mapping of
-    partition to offset (both non-negative ints, at least one pair), copied into a read-only one; or
-    a raw str in the wire form `partition:0,offset:42;partition:1,offset:300`, unchecked."""
+    `timestamp` startup mode with no timestamp and silently reads from the beginning. Streaming
+    statements only."""
 
     scan_bounded_mode: ScanBoundedMode | str | None = None
     """`sql.tables.scan.bounded.mode` (server default: the table's own, normally unbounded):
     overwrites `scan.bounded.mode` for Confluent-native tables in newly created queries, making a
     streaming statement's scans finite. Not applied to a table that already uses a non-default
-    value."""
+    value. Streaming statements only: refused for a snapshot one, which silently ignores it."""
 
     scan_bounded_timestamp_millis: EpochMillisLike | None = None
     """`sql.tables.scan.bounded.timestamp-millis`: where scans end when `scan_bounded_mode` is
     `timestamp`, and only then (each requires the other). A `datetime` (naive taken as UTC) or raw
-    epoch milliseconds; rendered as epoch milliseconds."""
+    epoch milliseconds; rendered as epoch milliseconds. Streaming statements only."""
 
     local_time_zone: str | None = None
     """`sql.local-time-zone` (server default `"UTC"`): the time zone used when converting
@@ -239,12 +234,20 @@ class StatementProperties:
     mapping at construction and is copied into a read-only one, so the instance stays as frozen as
     its fields -- hence the read-only `PropertiesMapping` annotation (not `PropertiesDict`)."""
 
+    _STREAMING_ONLY_FIELDS: ClassVar[tuple[str, ...]] = (
+        "scan_startup_mode",
+        "scan_startup_timestamp_millis",
+        "scan_bounded_mode",
+        "scan_bounded_timestamp_millis",
+    )
+    """Fields a snapshot statement silently ignores: it reads the whole table, whatever scan
+    positions it is given (in statement options or a table hint alike)."""
+
     _MODELED_KEY_TO_FIELD: ClassVar[dict[Property, str]] = {
         Property.SNAPSHOT_WRITE_MODE: "snapshot_write_mode",
         Property.STATE_TTL: "state_ttl",
         Property.SCAN_STARTUP_MODE: "scan_startup_mode",
         Property.SCAN_STARTUP_TIMESTAMP_MILLIS: "scan_startup_timestamp_millis",
-        Property.SCAN_STARTUP_SPECIFIC_OFFSETS: "scan_startup_specific_offsets",
         Property.SCAN_BOUNDED_MODE: "scan_bounded_mode",
         Property.SCAN_BOUNDED_TIMESTAMP_MILLIS: "scan_bounded_timestamp_millis",
         Property.LOCAL_TIME_ZONE: "local_time_zone",
@@ -257,20 +260,13 @@ class StatementProperties:
         self._reject_wrong_enum("scan_startup_mode", self.scan_startup_mode, ScanStartupMode)
         self._reject_wrong_enum("scan_bounded_mode", self.scan_bounded_mode, ScanBoundedMode)
         self._reject_wrong_field_types()
+        self._reject_unusable_startup_mode()
         for mode_field, mode_value, payload_field in (
             ("scan_startup_mode", "timestamp", "scan_startup_timestamp_millis"),
-            ("scan_startup_mode", "specific-offsets", "scan_startup_specific_offsets"),
             ("scan_bounded_mode", "timestamp", "scan_bounded_timestamp_millis"),
         ):
             self._reject_mode_payload_mismatch(mode_field, mode_value, payload_field)
         self._reject_extra_collisions()
-        if isinstance(self.scan_startup_specific_offsets, Mapping):
-            # Read-only copy, like extra below, so the instance stays as frozen as it claims.
-            object.__setattr__(
-                self,
-                "scan_startup_specific_offsets",
-                MappingProxyType(dict(self.scan_startup_specific_offsets)),
-            )
         # Snapshot extra into a read-only mapping so the collision check above can't be voided by
         # mutating extra after construction. object.__setattr__ is the frozen escape hatch.
         object.__setattr__(self, "extra", MappingProxyType(dict(self.extra)))
@@ -318,7 +314,6 @@ class StatementProperties:
             if isinstance(value, bool):
                 raise InterfaceError(f"{name} must be a datetime, an int, or None, got bool")
             self._reject_wrong_type(name, value, (datetime, int), "a datetime, an int, or None")
-        self._reject_specific_offsets_shape()
         self._reject_wrong_type("local_time_zone", self.local_time_zone, str, "a str or None")
         if not isinstance(self.extra, Mapping):
             raise InterfaceError(f"extra must be a mapping, got {type(self.extra).__name__}")
@@ -331,27 +326,16 @@ class StatementProperties:
         if value is not None and not isinstance(value, expected):
             raise InterfaceError(f"{field_name} must be {description}, got {type(value).__name__}")
 
-    def _reject_specific_offsets_shape(self) -> None:
-        """scan_startup_specific_offsets: a raw str (unchecked), or a non-empty mapping of
-        non-negative int partitions to non-negative int offsets (bool, an int subclass, is no
-        partition or offset)."""
-        offsets = self.scan_startup_specific_offsets
-        if offsets is None or isinstance(offsets, str):
-            return
-        if not isinstance(offsets, Mapping):
+    def _reject_unusable_startup_mode(self) -> None:
+        """`specific-offsets` can't work as a statement option (see ScanStartupMode), so fail here,
+        before submission, pointing at the table hint that does work."""
+        if self.scan_startup_mode == "specific-offsets":
             raise InterfaceError(
-                "scan_startup_specific_offsets must be a mapping of partition to offset, a raw "
-                f"str, or None, got {type(offsets).__name__}"
+                "scan_startup_mode='specific-offsets' doesn't take effect as a statement option "
+                "(Confluent Cloud never applies sql.tables.scan.startup.specific-offsets); use a "
+                "table hint instead: /*+ OPTIONS('scan.startup.mode'='specific-offsets', "
+                "'scan.startup.specific-offsets'='partition:0,offset:42') */"
             )
-        if not offsets:
-            raise InterfaceError("scan_startup_specific_offsets must name at least one partition")
-        for partition, offset in offsets.items():
-            for what, value in (("partition", partition), ("offset", offset)):
-                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                    raise InterfaceError(
-                        f"scan_startup_specific_offsets {what}s must be non-negative ints, "
-                        f"got {value!r}"
-                    )
 
     def _reject_mode_payload_mismatch(
         self, mode_field: str, mode_value: str, payload_field: str
@@ -367,6 +351,18 @@ class StatementProperties:
             raise InterfaceError(
                 f"{payload_field} requires {mode_field}='{mode_value}', got {mode_field}="
                 + ("None" if mode is None else f"'{mode}'")
+            )
+
+    def _reject_streaming_only_fields_in(self, execution_mode: ExecutionMode) -> None:
+        """Raise if this is for a snapshot statement and any streaming-only field is set."""
+        if not execution_mode.is_snapshot:
+            return
+        set_fields = [f for f in self._STREAMING_ONLY_FIELDS if getattr(self, f) is not None]
+        if set_fields:
+            raise InterfaceError(
+                f"StatementProperties scan options are streaming-only, but a snapshot statement "
+                f"was given {', '.join(set_fields)}: it reads the whole table and Confluent Cloud "
+                "silently ignores scan positions. Use a streaming cursor, or leave them unset."
             )
 
     def _reject_extra_collisions(self) -> None:
@@ -395,10 +391,6 @@ class StatementProperties:
             props[Property.SCAN_STARTUP_TIMESTAMP_MILLIS] = _to_epoch_millis(
                 self.scan_startup_timestamp_millis
             )
-        if self.scan_startup_specific_offsets is not None:
-            props[Property.SCAN_STARTUP_SPECIFIC_OFFSETS] = _to_specific_offsets(
-                self.scan_startup_specific_offsets
-            )
         if self.scan_bounded_mode is not None:
             props[Property.SCAN_BOUNDED_MODE] = self.scan_bounded_mode
         if self.scan_bounded_timestamp_millis is not None:
@@ -412,6 +404,7 @@ class StatementProperties:
 
 def validate_properties_dict(
     properties: PropertiesDict | StatementProperties | None,
+    execution_mode: ExecutionMode | None = None,
 ) -> PropertiesDict:
     """Normalize and validate a caller-supplied `properties` argument into a fresh wire dict.
 
@@ -420,12 +413,17 @@ def validate_properties_dict(
     value is `str | int | bool`, and no key is in `DRIVER_OWNED_PROPERTIES` -- those are stamped by
     the driver's own connection/execution overlay and are not a caller knob.
 
+    Given the `execution_mode` the statement will run in, a `StatementProperties` with any
+    streaming-only (scan) field set is also rejected for a snapshot statement, which would silently
+    ignore it. A raw dict is not checked for this: it stays the unchecked escape hatch.
+
     Always returns a dict distinct from any dict the caller passed in, so a subsequent overlay step
     can add keys without mutating caller state.
 
     Raises:
         InterfaceError: if `properties` is not a dict/StatementProperties/None, a key isn't a str,
-            a value isn't str/int/bool, or a key is driver-owned.
+            a value isn't str/int/bool, a key is driver-owned, or a snapshot statement's
+            `StatementProperties` sets a scan field.
     """
     if properties is None:
         return {}
@@ -440,6 +438,8 @@ def validate_properties_dict(
     # contrast, is the caller's own object and must be copied before we or the overlay step touch
     # it.
     if downgraded_from_statement_properties := isinstance(properties, StatementProperties):
+        if execution_mode is not None:
+            properties._reject_streaming_only_fields_in(execution_mode)
         properties = properties.to_properties_dict()
 
     for key, value in properties.items():

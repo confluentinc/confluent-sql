@@ -11,6 +11,7 @@ from confluent_sql import (
     HIDDEN_LABEL,
     Connection,
     Cursor,
+    ExecutionMode,
     InterfaceError,
     ScanBoundedMode,
     ScanStartupMode,
@@ -20,6 +21,7 @@ from confluent_sql import (
 from confluent_sql.exceptions import NotSupportedError, OperationalError, RequestTimeoutError
 from confluent_sql.polling import poll_until
 from confluent_sql.statement import Op, Phase, Statement, StatementWarning
+from confluent_sql.types import PropertiesDict
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,9 @@ BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS = 120
 """How long a scan_bounded_mode-bounded streaming SELECT over the fixture table gets to reach
 COMPLETED after its rows are read. Generous for the cold compute-pool start (#227)."""
 
+
+STREAMING = ExecutionMode.STREAMING_QUERY
+SNAPSHOT = ExecutionMode.SNAPSHOT
 
 BATCH_A_IDS = [1, 2, 3]
 BATCH_B_IDS = [101, 102, 103]
@@ -69,6 +74,49 @@ def two_batch_table(
     finally:
         with connection.closing_cursor() as cursor:
             cursor.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.fixture(scope="module")
+def single_partition_two_batch_table(
+    connection: Connection, filtered_username: str, worker_id: str
+) -> Generator[str, None, None]:
+    """A one-partition table written in two separate snapshot INSERTs, batch A then batch B. Batch
+    A occupies offsets 0-2 of partition 0, so a start at offset 3 reads exactly batch B, whether
+    offset 3 is B's first row or A's transaction commit marker."""
+    table = f"pytest_one_partition_{filtered_username}_{worker_id}_{uuid4().hex[:8]}"
+    with connection.closing_cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (id INT) DISTRIBUTED INTO 1 BUCKETS")
+    try:
+        for ids in (BATCH_A_IDS, BATCH_B_IDS):
+            with connection.closing_cursor() as cursor:
+                values = ", ".join(f"({i})" for i in ids)
+                cursor.execute(f"INSERT INTO {table} VALUES {values}")
+        yield table
+    finally:
+        with connection.closing_cursor() as cursor:
+            cursor.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+FIXTURE_C1_VALUES = list(range(1, 11))
+"""The session fixture table's c1 column (see conftest's populated_table_connection)."""
+
+
+def _read_until(cursor: Cursor, expected: list[int], why_not: str) -> None:
+    """Read an unbounded streaming SELECT of one int column until exactly `expected` (sorted) has
+    arrived; on timeout, fail with `why_not` and what was read."""
+    rows: list = []
+
+    # Can't forward ctx: fetchmany() takes none. Its reads are non-blocking, though.
+    def read_everything(_ctx) -> list | None:
+        rows.extend(cursor.fetchmany(100))
+        values = sorted(row[0] for row in rows)  # type: ignore[index]
+        return values if values == expected else None
+
+    poll_until(
+        read_everything,
+        timeout=BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS,
+        on_timeout=lambda: OperationalError(f"read only {rows}: {why_not}"),
+    )
 
 
 def _execute_expecting_acceptance(cursor: Cursor, sql: str, properties: dict) -> None:
@@ -329,23 +377,32 @@ class TestCursor:
 
     @pytest.mark.slow
     @pytest.mark.parametrize(
-        ("cut_with", "expected_ids"),
+        ("mode", "cut_with", "expected_ids"),
         [
-            pytest.param("startup", BATCH_B_IDS, id="startup-after-cut"),
-            pytest.param("bounded", BATCH_A_IDS, id="bounded-before-cut"),
+            pytest.param(STREAMING, "startup", BATCH_B_IDS, id="streaming-startup-after-cut"),
+            pytest.param(STREAMING, "bounded", BATCH_A_IDS, id="streaming-bounded-before-cut"),
+            # Snapshot queries read the whole table: the cut is silently ignored, so the typed
+            # fields are refused and the options are sent as a raw dict to pin that.
+            pytest.param(SNAPSHOT, "startup", BATCH_A_IDS + BATCH_B_IDS, id="snapshot-startup"),
+            pytest.param(SNAPSHOT, "bounded", BATCH_A_IDS + BATCH_B_IDS, id="snapshot-bounded"),
         ],
     )
-    def test_scan_timestamp_cuts_at_the_given_moment(
+    def test_scan_timestamp_cuts_streaming_scans_only(
         self,
         connection: Connection,
         two_batch_table: tuple[str, datetime],
+        mode: ExecutionMode,
         cut_with: str,
         expected_ids: list[int],
     ):
-        """The `*.timestamp-millis` fields really cut the scan where they say (#357). Over a table
-        written in two batches, a startup timestamp at the cut sees only the later batch, and a
-        bounded timestamp at the cut sees only the earlier one. (The startup case is also bounded
-        at the latest offset, so it finishes and fetchall() works.)"""
+        """The `*.timestamp-millis` fields cut a streaming scan where they say, and are silently
+        ignored by a snapshot one (#357). Over a table written in two batches, a streaming start at
+        the cut sees only the later batch, and a streaming end at the cut only the earlier one. A
+        snapshot query sees both batches either way, as it does for the same options in a table
+        hint, which is why StatementProperties refuses scan fields for a snapshot statement: the
+        snapshot cases check that refusal, then send the same options as a raw dict (unchecked) to
+        pin the server's silent ignoring. (The startup cases are also bounded at the latest offset,
+        so streaming finishes and fetchall() works.)"""
         table, cut = two_batch_table
         if cut_with == "startup":
             properties = StatementProperties(
@@ -358,14 +415,21 @@ class TestCursor:
                 scan_bounded_mode=ScanBoundedMode.TIMESTAMP, scan_bounded_timestamp_millis=cut
             )
 
-        cursor = connection.streaming_cursor()
+        cursor = connection.cursor(mode=mode)
+        sent: StatementProperties | PropertiesDict = properties
+        if mode.is_snapshot:
+            with pytest.raises(InterfaceError, match="scan options are streaming-only"):
+                cursor.execute(f"SELECT id FROM {table}", timeout=120, properties=properties)
+            with pytest.raises(InterfaceError, match="No statement has been executed yet"):
+                _ = cursor.statement  # refused before submission
+            sent = properties.to_properties_dict()
         try:
-            cursor.execute(f"SELECT id FROM {table}", timeout=120, properties=properties)
+            cursor.execute(f"SELECT id FROM {table}", timeout=120, properties=sent)
             statement = cursor.statement
             assert statement is not None
             assert statement.is_bounded is True
             ids = sorted(row[0] for row in cursor.fetchall())  # type: ignore[index]
-            assert ids == expected_ids
+            assert ids == sorted(expected_ids)
         finally:
             cursor.delete_statement()
             cursor.close()
@@ -416,19 +480,7 @@ class TestCursor:
             # Echoed exactly as sent: the server fills in no startup timestamp of its own.
             assert "sql.tables.scan.startup.timestamp-millis" not in statement.properties
 
-            rows: list = []
-
-            # Can't forward ctx: fetchmany() takes none. Its reads are non-blocking, though.
-            def read_everything(_ctx) -> list | None:
-                rows.extend(cursor.fetchmany(100))
-                values = sorted(row[0] for row in rows)  # type: ignore[index]
-                return values if values == list(range(1, 11)) else None
-
-            poll_until(
-                read_everything,
-                timeout=BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS,
-                on_timeout=lambda: OperationalError(f"read only {rows}, not every row"),
-            )
+            _read_until(cursor, FIXTURE_C1_VALUES, "not every row")
         finally:
             # It runs forever: reap it before the session fixture drops the table.
             cursor.delete_statement()
@@ -450,21 +502,7 @@ class TestCursor:
                 f"SELECT c1 FROM {test_table_name}",
                 {"sql.tables.scan.startup.timestamp-millis": str(an_hour_from_now)},
             )
-            rows: list = []
-
-            # Can't forward ctx: fetchmany() takes none. Its reads are non-blocking, though.
-            def read_everything(_ctx) -> list | None:
-                rows.extend(cursor.fetchmany(100))
-                values = sorted(row[0] for row in rows)  # type: ignore[index]
-                return values if values == list(range(1, 11)) else None
-
-            poll_until(
-                read_everything,
-                timeout=BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS,
-                on_timeout=lambda: OperationalError(
-                    f"read only {rows}: was the future startup timestamp honoured?"
-                ),
-            )
+            _read_until(cursor, FIXTURE_C1_VALUES, "was the future startup timestamp honoured?")
         finally:
             cursor.delete_statement()
             cursor.close()
@@ -485,6 +523,81 @@ class TestCursor:
             statement = cursor.statement
             assert statement is not None
             assert statement.is_bounded is False, "the bounded timestamp was honoured after all"
+        finally:
+            cursor.delete_statement()
+            cursor.close()
+
+    @pytest.mark.slow
+    def test_set_scan_startup_specific_offsets_is_stored_but_not_applied(
+        self, connection: Connection, single_partition_two_batch_table: str
+    ):
+        """As statement options, a complete `specific-offsets` start fails at job submission:
+        Confluent Cloud lists sql.tables.scan.startup.specific-offsets as supported and stores it,
+        but never applies it to the table, so the source has the mode without offsets. That is
+        why StatementProperties rejects the mode (#357). A raw dict bypasses that check.
+
+        If this starts failing because the statement works, Confluent has fixed the option, and a
+        typed field for it (with a both-ways mode check) is worth reinstating."""
+        table = single_partition_two_batch_table
+        cursor = connection.streaming_cursor()
+        try:
+            with pytest.raises(OperationalError, match="Unable to create a source"):
+                cursor.execute(
+                    f"SELECT id FROM {table}",
+                    timeout=120,
+                    properties={
+                        "sql.tables.scan.startup.mode": "specific-offsets",
+                        "sql.tables.scan.startup.specific-offsets": "partition:0,offset:3",
+                        "sql.tables.scan.bounded.mode": "latest-offset",
+                    },
+                )
+            # The driver sent it and the server kept it: not lost on our side.
+            statement = cursor.statement
+            assert statement is not None
+            stored = connection._statements.get(statement.name).properties
+            assert stored["sql.tables.scan.startup.specific-offsets"] == "partition:0,offset:3"
+        finally:
+            cursor.delete_statement()
+            cursor.close()
+
+    @pytest.mark.slow
+    def test_hint_scan_startup_specific_offsets_starts_where_it_says(
+        self, connection: Connection, single_partition_two_batch_table: str
+    ):
+        """The working alternative the StatementProperties rejection points at: the same start in a
+        table hint. From offset 3 of the one-partition table, a streaming scan reads exactly batch
+        B. (Snapshot queries ignore scan positions, so this must stream.)"""
+        hint = (
+            "/*+ OPTIONS('scan.startup.mode'='specific-offsets', "
+            "'scan.startup.specific-offsets'='partition:0,offset:3', "
+            "'scan.bounded.mode'='latest-offset') */"
+        )
+        cursor = connection.streaming_cursor()
+        try:
+            cursor.execute(f"SELECT id FROM {single_partition_two_batch_table} {hint}", timeout=120)
+            ids = sorted(row[0] for row in cursor.fetchall())  # type: ignore[index]
+            assert ids == BATCH_B_IDS
+        finally:
+            cursor.delete_statement()
+            cursor.close()
+
+    @pytest.mark.slow
+    def test_raw_scan_startup_specific_offsets_without_mode_is_ignored(
+        self, connection: Connection, single_partition_two_batch_table: str
+    ):
+        """Offsets with no `specific-offsets` startup mode. Honoured, a start at offset 3 of the
+        one-partition table would read only batch B; if both batches arrive, the server silently
+        ignored the offsets (#357): the key alone does nothing, so it needs no typed field. (An
+        in-range offset on purpose: an out-of-range one could be reset to earliest and read
+        everything even if honoured.)"""
+        cursor = connection.streaming_cursor()
+        try:
+            _execute_expecting_acceptance(
+                cursor,
+                f"SELECT id FROM {single_partition_two_batch_table}",
+                {"sql.tables.scan.startup.specific-offsets": "partition:0,offset:3"},
+            )
+            _read_until(cursor, sorted(BATCH_A_IDS + BATCH_B_IDS), "were the offsets honoured?")
         finally:
             cursor.delete_statement()
             cursor.close()
