@@ -6,10 +6,10 @@ table's *enablement* of the feature, and nothing in this module creates or delet
 
 Both are asynchronous create / read / patch / delete resources addressed the same way (a table
 name in the path, `environment` + `spec.kafka_cluster` as the routing query), settling in the same
-shape (a ready phase to wait for, FAILED to raise on, a 404 that confirms removal). A subclass
-supplies what differs -- the path, a label for messages, the ready and failed phases, the not-found
-and already-exists exceptions, how to parse a response -- plus its own public `enable` / `update` /
-`disable` signatures, which assemble a payload and hand it to the `_post_enablement` /
+shape (settled phases to wait for, FAILED to raise on, a 404 that confirms removal). A subclass
+supplies what differs -- the path, a label for messages, the settled and failed phases, the
+not-found and already-exists exceptions, how to parse a response -- plus its own public `enable` /
+`update` / `disable` signatures, which assemble a payload and hand it to the `_post_enablement` /
 `_patch_enablement` / `_delete_enablement` steps here. Waiting is `poll_until` throughout,
 forwarding the wait's `Context` to each request.
 """
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from enum import StrEnum
 from typing import ClassVar, Generic, Protocol, TypeVar
 from urllib.parse import quote
@@ -52,8 +52,8 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
     """Control-plane base path of the resource."""
     LABEL: ClassVar[str]
     """Names the resource in messages: "<LABEL> is not enabled for table 'x'"."""
-    READY_PHASE: ClassVar[StrEnum]
-    """The phase a wait settles on."""
+    SETTLED_PHASES: ClassVar[tuple[StrEnum, ...]]
+    """The phases a wait settles on (returns at), for every waiting method."""
     FAILED_PHASE: ClassVar[StrEnum]
     """The phase a wait raises on."""
     NOT_FOUND_ERROR: ClassVar[type[TableEnablementError]]
@@ -136,16 +136,9 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
         return self._settle(table_name, self._parse_enablement(response.json()), wait, timeout)
 
     def _patch_enablement(
-        self,
-        table_name: str,
-        payload: StrAnyDict,
-        *,
-        wait: bool,
-        timeout: float,
-        settled_phases: Sequence[StrEnum] | None = None,
+        self, table_name: str, payload: StrAnyDict, *, wait: bool, timeout: float
     ) -> EnablementT:
-        """`PATCH {RESOURCE_PATH}/{table_name}`; 404 raises `NOT_FOUND_ERROR`. `settled_phases`
-        widens what the wait accepts beyond `READY_PHASE` (see `_wait_for_ready`)."""
+        """`PATCH {RESOURCE_PATH}/{table_name}`; 404 raises `NOT_FOUND_ERROR`."""
         logger.info(f"Updating {self.LABEL} for table '{table_name}'")
         response = self._request(
             self._path(table_name),
@@ -154,9 +147,7 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
             status_exceptions=self._not_found(table_name),
             error_prefix=f"Error updating {self.LABEL}",
         )
-        return self._settle(
-            table_name, self._parse_enablement(response.json()), wait, timeout, settled_phases
-        )
+        return self._settle(table_name, self._parse_enablement(response.json()), wait, timeout)
 
     def _delete_enablement(
         self, table_name: str, *, wait_for_removal: bool, timeout: float
@@ -176,35 +167,24 @@ class TableEnablementApi(ABC, Generic[EnablementT]):
 
     # --- Waiting
     def _settle(
-        self,
-        table_name: str,
-        enablement: EnablementT,
-        wait: bool,
-        timeout: float,
-        settled_phases: Sequence[StrEnum] | None = None,
+        self, table_name: str, enablement: EnablementT, wait: bool, timeout: float
     ) -> EnablementT:
         if not wait:
             return enablement
-        return self._wait_for_ready(table_name, enablement, timeout, settled_phases)
+        return self._wait_for_ready(table_name, enablement, timeout)
 
     def _wait_for_ready(
-        self,
-        table_name: str,
-        enablement: EnablementT,
-        timeout: float,
-        settled_phases: Sequence[StrEnum] | None = None,
+        self, table_name: str, enablement: EnablementT, timeout: float
     ) -> EnablementT:
-        """Poll until the enablement reaches a settled phase, refreshing via `_get_enablement`.
-
-        `settled_phases` defaults to just `READY_PHASE`; a caller for which another phase also
-        means "done" (an RTCE description update on a DEGRADED topic) widens it.
+        """Poll until the enablement reaches one of `SETTLED_PHASES`, refreshing via
+        `_get_enablement`.
 
         Raises:
             OperationalError: If the enablement reaches `FAILED_PHASE` (with the server's
                 explanation), or if no settled phase is reached within timeout (naming the last
                 phase seen, and the server's explanation of it, if any).
         """
-        settled = tuple(settled_phases or (self.READY_PHASE,))
+        settled = self.SETTLED_PHASES
 
         def raise_if_failed(candidate: EnablementT) -> None:
             if candidate.phase is self.FAILED_PHASE:
