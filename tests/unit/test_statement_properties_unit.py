@@ -2,7 +2,8 @@
 
 import json
 import re
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 
@@ -201,15 +202,19 @@ class TestStatementProperties:
         sp = StatementProperties(
             snapshot_write_mode=SnapshotWriteMode.FAST_WRITE,
             state_ttl=timedelta(hours=1),
-            scan_startup_mode=ScanStartupMode.LATEST_OFFSET,
-            scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
+            scan_startup_mode=ScanStartupMode.TIMESTAMP,
+            scan_startup_timestamp_millis=1_700_000_000_000,
+            scan_bounded_mode=ScanBoundedMode.TIMESTAMP,
+            scan_bounded_timestamp_millis=datetime(2024, 1, 1, tzinfo=UTC),
             local_time_zone="America/Los_Angeles",
         )
         assert sp.to_properties_dict() == {
             "sql.snapshot.write-mode": "fast-write",
             "sql.state-ttl": "3600 s",
-            "sql.tables.scan.startup.mode": "latest-offset",
-            "sql.tables.scan.bounded.mode": "latest-offset",
+            "sql.tables.scan.startup.mode": "timestamp",
+            "sql.tables.scan.startup.timestamp-millis": "1700000000000",
+            "sql.tables.scan.bounded.mode": "timestamp",
+            "sql.tables.scan.bounded.timestamp-millis": "1704067200000",
             "sql.local-time-zone": "America/Los_Angeles",
         }
 
@@ -281,7 +286,9 @@ class TestStatementProperties:
     def test_correct_enum_and_bare_string_do_not_raise(self):
         StatementProperties(snapshot_write_mode=SnapshotWriteMode.FAST_WRITE)
         StatementProperties(snapshot_write_mode="anything-goes")
-        StatementProperties(scan_startup_mode=ScanStartupMode.TIMESTAMP)
+        StatementProperties(
+            scan_startup_mode=ScanStartupMode.TIMESTAMP, scan_startup_timestamp_millis=0
+        )
         StatementProperties(scan_startup_mode="anything-goes")
         StatementProperties(scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET)
         StatementProperties(scan_bounded_mode="anything-goes")
@@ -365,6 +372,130 @@ class TestStatementProperties:
         sp = StatementProperties(extra=source)
         source["sql.another-future-option"] = "y"
         assert sp.to_properties_dict() == {"sql.some.future-option": "x"}
+
+
+SCAN_TIMESTAMP_PAIRS = [
+    pytest.param(
+        "scan_startup_mode",
+        "scan_startup_timestamp_millis",
+        "sql.tables.scan.startup.timestamp-millis",
+        ScanStartupMode.TIMESTAMP,
+        ScanStartupMode.LATEST_OFFSET,
+        id="startup",
+    ),
+    pytest.param(
+        "scan_bounded_mode",
+        "scan_bounded_timestamp_millis",
+        "sql.tables.scan.bounded.timestamp-millis",
+        ScanBoundedMode.TIMESTAMP,
+        ScanBoundedMode.LATEST_OFFSET,
+        id="bounded",
+    ),
+]
+"""Each scan mode field with its timestamp companion, that companion's wire key, the mode's
+`timestamp` member, and one other member."""
+
+
+@pytest.mark.parametrize(
+    ("mode_field", "ts_field", "wire_key", "timestamp_mode", "other_mode"), SCAN_TIMESTAMP_PAIRS
+)
+class TestScanTimestampFields:
+    """The `*.timestamp-millis` companions: a datetime (naive taken as UTC) or raw epoch ms, valid
+    only together with their mode's `timestamp` value."""
+
+    @pytest.mark.parametrize(
+        ("moment", "wire"),
+        [
+            pytest.param(datetime(2024, 1, 1, tzinfo=UTC), "1704067200000", id="aware-utc"),
+            pytest.param(
+                datetime(2024, 1, 1, 1, tzinfo=timezone(timedelta(hours=1))),
+                "1704067200000",
+                id="aware-other-zone",
+            ),
+            pytest.param(datetime(2024, 1, 1), "1704067200000", id="naive-is-utc"),
+            pytest.param(
+                datetime(2024, 1, 1, 0, 0, 0, 1999, tzinfo=UTC),
+                "1704067200001",
+                id="sub-ms-floored",
+            ),
+            pytest.param(1_704_067_200_000, "1704067200000", id="raw-int"),
+            # Floor, not truncation toward zero: half a millisecond before the epoch is -1.
+            pytest.param(
+                datetime(1969, 12, 31, 23, 59, 59, 999_500, tzinfo=UTC), "-1", id="pre-epoch-floor"
+            ),
+            # Caveat emptor: an int is not range-checked.
+            pytest.param(-5, "-5", id="raw-int-unchecked"),
+        ],
+    )
+    def test_renders_epoch_millis(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode, moment, wire
+    ):
+        sp = StatementProperties(**{mode_field: timestamp_mode, ts_field: moment})
+        assert sp.to_properties_dict()[wire_key] == wire
+
+    def test_raw_str_timestamp_mode_accepts_timestamp(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode
+    ):
+        """The cross-check compares wire strings, so a raw "timestamp" works like the member."""
+        sp = StatementProperties(**{mode_field: "timestamp", ts_field: 0})
+        assert sp.to_properties_dict()[wire_key] == "0"
+
+    @pytest.mark.parametrize("as_raw_str", [False, True], ids=["enum", "raw-str"])
+    def test_timestamp_mode_requires_timestamp(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode, as_raw_str
+    ):
+        kwargs: dict[str, Any] = {mode_field: "timestamp" if as_raw_str else timestamp_mode}
+        with pytest.raises(InterfaceError, match=rf"{mode_field}='timestamp' requires {ts_field}"):
+            StatementProperties(**kwargs)
+
+    @pytest.mark.parametrize("mode_is_set", [True, False], ids=["other-mode", "mode-unset"])
+    def test_timestamp_requires_timestamp_mode(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode, mode_is_set
+    ):
+        kwargs = {ts_field: 0, mode_field: other_mode if mode_is_set else None}
+        got = f"'{other_mode}'" if mode_is_set else "None"
+        with pytest.raises(
+            InterfaceError,
+            match=rf"{ts_field} requires {mode_field}='timestamp', got {mode_field}={got}",
+        ):
+            StatementProperties(**kwargs)
+
+    @pytest.mark.parametrize(
+        "bad",
+        ["1704067200000", 1.5, True, date(2024, 1, 1), timedelta(hours=1)],
+        ids=["str", "float", "bool", "date", "timedelta"],
+    )
+    def test_wrong_type_raises(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode, bad
+    ):
+        """bool is rejected explicitly: it is an int subclass, but True is no timestamp."""
+        with pytest.raises(
+            InterfaceError,
+            match=rf"{ts_field} must be a datetime, an int, or None, got {type(bad).__name__}",
+        ):
+            StatementProperties(**{mode_field: timestamp_mode, ts_field: bad})
+
+    def test_companion_of_the_other_mode_raises(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode
+    ):
+        """The copy-paste slip: this pair's timestamp mode, the other pair's timestamp. Both halves
+        are unmatched, so it is rejected either way round."""
+        other_ts_field = (
+            "scan_bounded_timestamp_millis"
+            if ts_field == "scan_startup_timestamp_millis"
+            else "scan_startup_timestamp_millis"
+        )
+        with pytest.raises(InterfaceError, match="requires"):
+            StatementProperties(**{mode_field: timestamp_mode, other_ts_field: 0})
+
+    def test_extra_may_not_carry_timestamp_key(
+        self, mode_field, ts_field, wire_key, timestamp_mode, other_mode
+    ):
+        with pytest.raises(
+            InterfaceError,
+            match=rf"extra may not contain '{re.escape(wire_key)}'; set it via the {ts_field}",
+        ):
+            StatementProperties(extra={wire_key: "0"})
 
 
 class TestDriverOwnedProperties:
