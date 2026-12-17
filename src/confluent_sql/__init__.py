@@ -69,6 +69,7 @@ from .statement import HIDDEN_LABEL, Op, StatementWarning, WarningSeverity
 from .statement_properties import (
     Property,
     PropertyValue,
+    ScanBoundedMode,
     ScanStartupMode,
     SnapshotMode,
     SnapshotWriteMode,
@@ -192,6 +193,7 @@ __all__ = [
     "PropertiesMapping",
     "Property",
     "PropertyValue",
+    "ScanBoundedMode",
     "ScanStartupMode",
     "SnapshotMode",
     "SnapshotWriteMode",

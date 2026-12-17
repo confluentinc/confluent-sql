@@ -1472,9 +1472,10 @@ class Connection:
             overlaid.
 
         Raises:
-            InterfaceError: If properties parameter is invalid (not a dict, invalid keys/values).
+            InterfaceError: If properties parameter is invalid (not a dict, invalid keys/values),
+                or a snapshot statement's StatementProperties sets a streaming-only scan field.
         """
-        merged_properties = validate_properties_dict(properties)
+        merged_properties = validate_properties_dict(properties, execution_mode)
 
         # Connection-level default (#168): fills in only when the caller didn't already set it.
         if self._local_time_zone is not None and Property.LOCAL_TIME_ZONE not in merged_properties:

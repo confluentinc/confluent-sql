@@ -10,7 +10,7 @@ import os
 from datetime import timedelta
 
 import confluent_sql
-from confluent_sql import Property, ScanStartupMode, SnapshotWriteMode, StatementProperties
+from confluent_sql import Property, SnapshotWriteMode, StatementProperties
 
 conn = confluent_sql.connect(
     flink_api_key=os.environ["CONFLUENT_FLINK_API_KEY"],
@@ -30,14 +30,14 @@ try:
     # set are emitted, so unset ones never pin a server default.
 
     # This example is a bit silly, considering these particular properties would not affect this
-    # query, but it illustrates the API.
+    # query, but it illustrates the API. (The typed scan fields, such as scan_startup_mode, are
+    # streaming-only: this cursor is a snapshot one, so setting them here would raise.)
     cursor.execute(
         "SELECT * FROM orders WHERE status = %s",
         ("pending",),
         properties=StatementProperties(
             state_ttl=timedelta(hours=1),  # rendered to the Flink duration string "3600 s"
             snapshot_write_mode=SnapshotWriteMode.FAST_WRITE,
-            scan_startup_mode=ScanStartupMode.EARLIEST_OFFSET,
             # `extra` escape hatch for a property not yet a typed field; `Property` still gives
             # the key autocomplete and validation even though the value stays a raw string. A
             # bare string key works here too (e.g. "sql.tables.scan.idle-timeout") -- `Property`
