@@ -93,6 +93,7 @@ from .tableflow import (
     TableflowTopicSpec,
     TableFormat,
 )
+from .transport import CloudScope
 from .types import PropertiesDict, PropertiesMapping, SqlNone, YearMonthInterval
 from .variant import UndecodableVariant
 
@@ -110,6 +111,7 @@ __all__ = [
     "AuthMethod",
     "KeyPair",
     "KeyScope",
+    "CloudScope",
     "Cursor",
     "ExecutionMode",
     "Op",

@@ -390,7 +390,14 @@ class ArtifactsApi:
         self._cloud_region = cloud_region
         self._endpoint = endpoint
 
-    def _scope(self) -> CloudScope:
+    def cloud_scope(self) -> CloudScope:
+        """The cloud and region artifact calls will address: `cloud_provider`/`cloud_region` if
+        both are known (supplied or inferred), else parsed from a standard Flink endpoint. Makes
+        no request, so a caller can fail fast before doing other work.
+
+        Raises:
+            ProgrammingError: If neither source yields both (the same error artifact calls raise).
+        """
         return resolve_cloud_scope(
             self._cloud_provider, self._cloud_region, self._endpoint, subject="Artifacts"
         )
@@ -403,7 +410,7 @@ class ArtifactsApi:
         return f"{self._ARTIFACTS_PATH}/{quote(artifact_id, safe='')}"
 
     def _scope_params(self, *, with_environment: bool = True) -> dict[str, str]:
-        cloud, region = self._scope()
+        cloud, region = self.cloud_scope()
         params = {Fields.CLOUD: cloud, Fields.REGION: region}
         if with_environment:
             params[Fields.ENVIRONMENT] = self._environment_id
@@ -411,7 +418,7 @@ class ArtifactsApi:
 
     def _get_upload_url(self, content_format: ArtifactContentFormat | str) -> PresignedUploadUrl:
         """Request a presigned upload target."""
-        cloud, region = self._scope()
+        cloud, region = self.cloud_scope()
         payload = build_presign_payload(
             content_format=_normalize_content_format(content_format),
             cloud=cloud,
@@ -527,7 +534,7 @@ class ArtifactsApi:
         target = self._get_upload_url(fmt)
         self._upload(target, file, upload_timeout=upload_timeout, retry=upload_retry)
 
-        cloud, region = self._scope()
+        cloud, region = self.cloud_scope()
         payload = build_create_payload(
             display_name=display_name,
             upload_id=target.upload_id,
