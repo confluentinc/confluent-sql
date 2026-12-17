@@ -14,9 +14,11 @@ from confluent_sql import (
     ArtifactContentFormat,
     ArtifactNotFoundError,
     ArtifactRuntimeLanguage,
+    CloudScope,
     FlinkArtifact,
     InterfaceError,
     OperationalError,
+    ProgrammingError,
     RequestTimeoutError,
     UploadRetry,
 )
@@ -752,3 +754,47 @@ class TestGetListUpdateDelete:
     def test_get_upload_url_rejects_unknown_format(self) -> None:
         with pytest.raises(InterfaceError, match="unknown content_format"):
             _api(FakeContext())._get_upload_url("TARBALL")
+
+
+class TestCloudScope:
+    """`cloud_scope()` is public so a caller can fail fast; it makes no request."""
+
+    @staticmethod
+    def _scoped(**overrides: Any) -> ArtifactsApi:
+        ctx = FakeContext()
+        kwargs: dict[str, Any] = {
+            "environment_id": ENV_ID,
+            "cloud_provider": CLOUD,
+            "cloud_region": REGION,
+            "endpoint": "",
+        }
+        kwargs.update(overrides)
+        return ArtifactsApi(ctx.request, **kwargs)
+
+    def test_explicit_provider_and_region_win_over_the_endpoint(self) -> None:
+        api = self._scoped(endpoint="https://flink.eu-west-1.gcp.confluent.cloud")
+        assert api.cloud_scope() == CloudScope(CLOUD.upper(), REGION)
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "https://flink.us-east-2.aws.confluent.cloud",
+            "https://flink.us-east-2.aws.private.confluent.cloud",
+        ],
+    )
+    def test_parses_a_standard_endpoint(self, endpoint: str) -> None:
+        api = self._scoped(cloud_provider=None, cloud_region=None, endpoint=endpoint)
+        assert api.cloud_scope() == CloudScope("AWS", "us-east-2")
+
+    def test_nonstandard_endpoint_without_provider_and_region_raises(self) -> None:
+        ctx = FakeContext()
+        api = ArtifactsApi(
+            ctx.request,
+            environment_id=ENV_ID,
+            cloud_provider=None,
+            cloud_region=None,
+            endpoint="https://flink.example.com",
+        )
+        with pytest.raises(ProgrammingError, match="Artifacts are scoped"):
+            api.cloud_scope()
+        assert ctx.requests == []

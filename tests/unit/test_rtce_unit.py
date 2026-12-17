@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from confluent_sql import (
+    CloudScope,
     InterfaceError,
     OperationalError,
     ProgrammingError,
@@ -257,6 +258,44 @@ MALFORMED_TABLE_NAMES = [
     "a/../b",
     "orders\n",  # `$` alone would accept a trailing newline
 ]
+
+
+class TestCloudScope:
+    """`cloud_scope()` is the side-effect-free check `enable()` itself routes through."""
+
+    def test_explicit_provider_and_region_win_over_the_endpoint(self) -> None:
+        api = _api(endpoint="https://flink.eu-west-1.gcp.confluent.cloud")
+        assert api.cloud_scope() == CloudScope("AWS", "us-east-2")
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "https://flink.us-east-2.aws.confluent.cloud",
+            "https://flink.us-east-2.aws.private.confluent.cloud",
+        ],
+    )
+    def test_parses_a_standard_endpoint(self, endpoint: str) -> None:
+        api = _api(cloud_provider=None, cloud_region=None, endpoint=endpoint)
+        assert api.cloud_scope() == CloudScope("AWS", "us-east-2")
+
+    def test_nonstandard_endpoint_without_provider_and_region_raises(self) -> None:
+        api = _api(cloud_provider=None, cloud_region=None, endpoint="https://flink.example.com")
+        api._request = Mock()
+        with pytest.raises(ProgrammingError, match="Lightning tables are scoped"):
+            api.cloud_scope()
+        api._request.assert_not_called()
+
+    def test_enable_routes_through_cloud_scope(self) -> None:
+        api = _api()
+        api._request = Mock()
+        api.cloud_scope = Mock(side_effect=ProgrammingError("boom"))  # type: ignore[method-assign]
+        with pytest.raises(ProgrammingError, match="boom"):
+            api.enable("orders", description=DESCRIPTION)
+        api._request.assert_not_called()
+
+    def test_inferred_values_flow_through_the_connection(self, mocker) -> None:
+        conn = _connect(cloud_provider="gcp", cloud_region="eu-west-1")
+        assert conn.get_rtce_api().cloud_scope() == CloudScope("GCP", "eu-west-1")
 
 
 class TestValidators:
