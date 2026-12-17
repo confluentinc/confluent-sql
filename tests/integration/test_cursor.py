@@ -233,8 +233,10 @@ class TestCursor:
             values = sorted(row[0] for row in rows)  # type: ignore[index]
             assert values == list(range(1, populated_table_rowcount + 1))
 
-            def completed(_ctx) -> Statement | None:
-                refreshed = populated_table_connection.get_statement(statement.name)
+            def completed(ctx) -> Statement | None:
+                # Forward the wait's ctx so each status GET (and its retries) stays inside the
+                # poll's deadline; the public get_statement() takes no ctx.
+                refreshed = populated_table_connection._statements.get(statement.name, ctx=ctx)
                 if refreshed.phase is Phase.FAILED:
                     raise OperationalError(f"bounded scan FAILED: {refreshed.status.get('detail')}")
                 return refreshed if refreshed.phase is Phase.COMPLETED else None
