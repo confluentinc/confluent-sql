@@ -142,6 +142,8 @@ def _read_bounded_to_end(cursor: Cursor) -> list[Any]:
 
     compressor = cursor.changelog_compressor()
 
+    # Can't forward ctx: get_current_snapshot()/fetchmany() take none. Their reads are
+    # non-blocking, though, so an attempt never sits waiting for data past the deadline.
     def drained(_ctx) -> list[Any] | None:
         snapshot = compressor.get_current_snapshot()
         return None if cursor.may_have_results else snapshot
@@ -163,6 +165,8 @@ def _read_unbounded_until(cursor: Cursor, expected: Counter) -> list[Any]:
     compressor = None if append_only else cursor.changelog_compressor()
     rows: list[Any] = []
 
+    # Can't forward ctx: get_current_snapshot()/fetchmany() take none. Their reads are
+    # non-blocking, though, so an attempt never sits waiting for data past the deadline.
     def reached_expected(_ctx) -> list[Any] | None:
         nonlocal rows
         if compressor is None:
@@ -576,6 +580,7 @@ def test_streaming_write_returns_at_running_and_fills_sink(
 
         expected = [6, 7, 8, 9, 10]
 
+        # Can't forward ctx: a snapshot execute() takes none, only its own timeout.
         def sink_filled(_ctx) -> list[int] | None:
             values = sorted(row[0] for row in _select_rows(connection, f"SELECT c1 FROM {sink}"))
             return values if values == expected else None
