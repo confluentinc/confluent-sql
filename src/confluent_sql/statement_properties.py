@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar
@@ -97,15 +97,52 @@ class ScanStartupMode(PropertyValue):
 
     This is Confluent's set, which is deliberately *not* Apache Flink's: Flink additionally offers
     `group-offsets` and defaults to it, whereas Confluent omits it and defaults to
-    `earliest-offset`. `timestamp` and `specific-offsets` each require their companion option
-    (`sql.tables.scan.startup.timestamp-millis` / `sql.tables.scan.startup.specific-offsets`) to be
-    set as well.
+    `earliest-offset`. `timestamp` requires `StatementProperties.scan_startup_timestamp_millis`
+    as well. `specific-offsets` requires `sql.tables.scan.startup.specific-offsets`, which is not
+    modeled; pass it via `extra`.
     """
 
     EARLIEST_OFFSET = "earliest-offset"
     LATEST_OFFSET = "latest-offset"
     TIMESTAMP = "timestamp"
     SPECIFIC_OFFSETS = "specific-offsets"
+
+
+class ScanBoundedMode(PropertyValue):
+    """Values for `Property.SCAN_BOUNDED_MODE` -- where Confluent-native table scans end.
+
+    Setting any mode but `unbounded` makes a streaming statement's table scans finite: e.g.
+    `latest-offset` reads up to each partition's latest offset as of the start of consumption,
+    then the statement can finish. `timestamp` requires
+    `StatementProperties.scan_bounded_timestamp_millis` as well.
+
+    A table's own `scan.bounded.mode` also accepts `specific-offsets`, but as a statement option
+    it is rejected at submission ("Invalid value for option 'sql.tables.scan.bounded.mode'"), so
+    it is not offered here.
+    """
+
+    LATEST_OFFSET = "latest-offset"
+    TIMESTAMP = "timestamp"
+    UNBOUNDED = "unbounded"
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+EpochMillisLike = datetime | int
+"""A moment for the `*.timestamp-millis` options: a `datetime` (naive ones are taken as UTC) or a
+raw count of milliseconds since the Unix epoch."""
+
+
+def _to_epoch_millis(moment: EpochMillisLike) -> str:
+    """Render a moment to the decimal epoch-milliseconds string the `*.timestamp-millis` options
+    take. A naive `datetime` is taken as UTC; sub-millisecond precision is floored away (Kafka
+    record timestamps are whole milliseconds). An `int` passes through unchecked: caveat emptor,
+    as seconds where milliseconds are meant would go unnoticed."""
+    if isinstance(moment, datetime):
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return str((moment - _EPOCH) // timedelta(milliseconds=1))
+    return str(moment)
 
 
 def _to_flink_duration(delta: timedelta) -> str:
@@ -160,6 +197,23 @@ class StatementProperties:
     `scan.startup.mode` for Confluent-native tables in newly created queries. Not applied to a table
     that already uses a non-default value."""
 
+    scan_startup_timestamp_millis: EpochMillisLike | None = None
+    """`sql.tables.scan.startup.timestamp-millis`: where scans begin when `scan_startup_mode` is
+    `timestamp`, and only then (each requires the other). A `datetime` (naive taken as UTC) or raw
+    epoch milliseconds; rendered as epoch milliseconds. The check matters: Confluent Cloud accepts a
+    `timestamp` startup mode with no timestamp and silently reads from the beginning."""
+
+    scan_bounded_mode: ScanBoundedMode | str | None = None
+    """`sql.tables.scan.bounded.mode` (server default: the table's own, normally unbounded):
+    overwrites `scan.bounded.mode` for Confluent-native tables in newly created queries, making a
+    streaming statement's scans finite. Not applied to a table that already uses a non-default
+    value."""
+
+    scan_bounded_timestamp_millis: EpochMillisLike | None = None
+    """`sql.tables.scan.bounded.timestamp-millis`: where scans end when `scan_bounded_mode` is
+    `timestamp`, and only then (each requires the other). A `datetime` (naive taken as UTC) or raw
+    epoch milliseconds; rendered as epoch milliseconds."""
+
     local_time_zone: str | None = None
     """`sql.local-time-zone` (server default `"UTC"`): the time zone used when converting
     `TIMESTAMP_LTZ` to types without a zone (`TIMESTAMP`, `TIME`, or `STRING`). A TZDB id like
@@ -175,6 +229,9 @@ class StatementProperties:
         Property.SNAPSHOT_WRITE_MODE: "snapshot_write_mode",
         Property.STATE_TTL: "state_ttl",
         Property.SCAN_STARTUP_MODE: "scan_startup_mode",
+        Property.SCAN_STARTUP_TIMESTAMP_MILLIS: "scan_startup_timestamp_millis",
+        Property.SCAN_BOUNDED_MODE: "scan_bounded_mode",
+        Property.SCAN_BOUNDED_TIMESTAMP_MILLIS: "scan_bounded_timestamp_millis",
         Property.LOCAL_TIME_ZONE: "local_time_zone",
     }
     """Every property this class models as a typed field, mapped to that field's name -- the source
@@ -183,7 +240,20 @@ class StatementProperties:
     def __post_init__(self) -> None:
         self._reject_wrong_enum("snapshot_write_mode", self.snapshot_write_mode, SnapshotWriteMode)
         self._reject_wrong_enum("scan_startup_mode", self.scan_startup_mode, ScanStartupMode)
+        self._reject_wrong_enum("scan_bounded_mode", self.scan_bounded_mode, ScanBoundedMode)
         self._reject_wrong_field_types()
+        self._reject_mode_timestamp_mismatch(
+            "scan_startup_mode",
+            self.scan_startup_mode,
+            "scan_startup_timestamp_millis",
+            self.scan_startup_timestamp_millis,
+        )
+        self._reject_mode_timestamp_mismatch(
+            "scan_bounded_mode",
+            self.scan_bounded_mode,
+            "scan_bounded_timestamp_millis",
+            self.scan_bounded_timestamp_millis,
+        )
         self._reject_extra_collisions()
         # Snapshot extra into a read-only mapping so the collision check above can't be voided by
         # mutating extra after construction. object.__setattr__ is the frozen escape hatch.
@@ -219,18 +289,45 @@ class StatementProperties:
             str,
             "a ScanStartupMode, a raw str, or None",
         )
+        self._reject_wrong_type(
+            "scan_bounded_mode",
+            self.scan_bounded_mode,
+            str,
+            "a ScanBoundedMode, a raw str, or None",
+        )
         self._reject_wrong_type("state_ttl", self.state_ttl, timedelta, "a timedelta or None")
+        for name in ("scan_startup_timestamp_millis", "scan_bounded_timestamp_millis"):
+            value = getattr(self, name)
+            # bool is an int subclass, but True is no timestamp.
+            if isinstance(value, bool):
+                raise InterfaceError(f"{name} must be a datetime, an int, or None, got bool")
+            self._reject_wrong_type(name, value, (datetime, int), "a datetime, an int, or None")
         self._reject_wrong_type("local_time_zone", self.local_time_zone, str, "a str or None")
         if not isinstance(self.extra, Mapping):
             raise InterfaceError(f"extra must be a mapping, got {type(self.extra).__name__}")
 
     @staticmethod
     def _reject_wrong_type(
-        field_name: str, value: object, expected: type, description: str
+        field_name: str, value: object, expected: type | tuple[type, ...], description: str
     ) -> None:
         """Reject a non-None field value that isn't an instance of `expected`; None is always ok."""
         if value is not None and not isinstance(value, expected):
             raise InterfaceError(f"{field_name} must be {description}, got {type(value).__name__}")
+
+    @staticmethod
+    def _reject_mode_timestamp_mismatch(
+        mode_field: str, mode: object, timestamp_field: str, timestamp: object
+    ) -> None:
+        """A `timestamp` scan mode and its timestamp field require each other. Compares by wire
+        string, so the enum member and a raw "timestamp" str behave the same."""
+        is_timestamp_mode = mode == "timestamp"
+        if is_timestamp_mode and timestamp is None:
+            raise InterfaceError(f"{mode_field}='timestamp' requires {timestamp_field}")
+        if timestamp is not None and not is_timestamp_mode:
+            raise InterfaceError(
+                f"{timestamp_field} requires {mode_field}='timestamp', got {mode_field}="
+                + ("None" if mode is None else f"'{mode}'")
+            )
 
     def _reject_extra_collisions(self) -> None:
         """Reject any `extra` key a typed field already models -- one spelling per property."""
@@ -254,6 +351,16 @@ class StatementProperties:
             props[Property.STATE_TTL] = _to_flink_duration(self.state_ttl)
         if self.scan_startup_mode is not None:
             props[Property.SCAN_STARTUP_MODE] = self.scan_startup_mode
+        if self.scan_startup_timestamp_millis is not None:
+            props[Property.SCAN_STARTUP_TIMESTAMP_MILLIS] = _to_epoch_millis(
+                self.scan_startup_timestamp_millis
+            )
+        if self.scan_bounded_mode is not None:
+            props[Property.SCAN_BOUNDED_MODE] = self.scan_bounded_mode
+        if self.scan_bounded_timestamp_millis is not None:
+            props[Property.SCAN_BOUNDED_TIMESTAMP_MILLIS] = _to_epoch_millis(
+                self.scan_bounded_timestamp_millis
+            )
         if self.local_time_zone is not None:
             props[Property.LOCAL_TIME_ZONE] = self.local_time_zone
         return props

@@ -1,7 +1,7 @@
 import logging
 import re
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -11,6 +11,8 @@ from confluent_sql import (
     Connection,
     Cursor,
     InterfaceError,
+    ScanBoundedMode,
+    ScanStartupMode,
     StatementDeletedError,
     StatementProperties,
 )
@@ -23,6 +25,22 @@ logger = logging.getLogger(__name__)
 """A one column very fast to complete query."""
 SINGLE_COLUMN_QUERY = "SELECT 42 as answer FROM `INFORMATION_SCHEMA`.`TABLES`"
 # (Queries against INFORMATION_SCHEMA execute very quickly)
+
+BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS = 120
+"""How long a scan_bounded_mode-bounded streaming SELECT over the fixture table gets to reach
+COMPLETED after its rows are read. Generous for the cold compute-pool start (#227)."""
+
+
+def _execute_expecting_acceptance(cursor: Cursor, sql: str, properties: dict) -> None:
+    """Execute a statement whose raw properties the server might reject, turning a rejection into
+    a failure that says what it means: that half of the StatementProperties cross-check only fails
+    earlier, so the CHANGELOG need not count it as breaking."""
+    try:
+        cursor.execute(sql, timeout=120, properties=properties)
+    except OperationalError as e:
+        pytest.fail(
+            f"server rejected {properties}, so the construction check only fails earlier: {e}"
+        )
 
 
 class TestCursor:
@@ -196,6 +214,197 @@ class TestCursor:
         # Verify we can fetch results
         row = cursor.fetchone()
         assert row is not None  # Test table is populated
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize(
+        "make_properties",
+        [
+            pytest.param(
+                lambda: StatementProperties(scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET),
+                id="latest-offset",
+            ),
+            # Start at epoch 0 (a raw int: every row) and end a minute from now (an aware datetime:
+            # after every row, clock skew included). Both timestamp fields go over the wire.
+            pytest.param(
+                lambda: StatementProperties(
+                    scan_startup_mode=ScanStartupMode.TIMESTAMP,
+                    scan_startup_timestamp_millis=0,
+                    scan_bounded_mode=ScanBoundedMode.TIMESTAMP,
+                    scan_bounded_timestamp_millis=datetime.now(UTC) + timedelta(minutes=1),
+                ),
+                id="timestamp",
+            ),
+        ],
+    )
+    def test_scan_bounded_mode_makes_streaming_scan_finite(
+        self,
+        populated_table_connection: Connection,
+        test_table_name: str,
+        populated_table_rowcount: int,
+        make_properties,
+    ):
+        """StatementProperties.scan_bounded_mode bounds a streaming table scan (#357).
+
+        The same streaming SELECT without the property is unbounded: see
+        test_streaming_append_only_cursor, which asserts `is_bounded is False` over this table.
+        With it, the server echoes every property back as sent, reports the statement bounded, a
+        streaming fetchall() (refused for an unbounded statement) returns exactly the fixture's
+        rows, and the statement runs to COMPLETED on its own.
+        """
+        properties: StatementProperties = make_properties()
+        cursor = populated_table_connection.streaming_cursor()
+        try:
+            cursor.execute(f"SELECT c1 FROM {test_table_name}", properties=properties)
+            statement = cursor.statement
+            assert statement is not None
+            for key, value in properties.to_properties_dict().items():
+                assert statement.properties[key] == str(value)
+            assert statement.is_bounded is True
+            assert statement.is_append_only is True
+
+            rows = cursor.fetchall()
+            values = sorted(row[0] for row in rows)  # type: ignore[index]
+            assert values == list(range(1, populated_table_rowcount + 1))
+
+            def completed(ctx) -> Statement | None:
+                # Forward the wait's ctx so each status GET (and its retries) stays inside the
+                # poll's deadline; the public get_statement() takes no ctx.
+                refreshed = populated_table_connection._statements.get(statement.name, ctx=ctx)
+                if refreshed.phase is Phase.FAILED:
+                    raise OperationalError(f"bounded scan FAILED: {refreshed.status.get('detail')}")
+                return refreshed if refreshed.phase is Phase.COMPLETED else None
+
+            poll_until(
+                completed,
+                timeout=BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS,
+                on_timeout=lambda: OperationalError(
+                    f"bounded streaming scan {statement.name} not COMPLETED within "
+                    f"{BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS}s"
+                ),
+            )
+        finally:
+            # Reap it either way before the session-scoped table fixture drops the table.
+            cursor.delete_statement()
+            cursor.close()
+
+    def test_scan_bounded_mode_specific_offsets_is_rejected(
+        self, populated_table_connection: Connection, test_table_name: str
+    ):
+        """`specific-offsets` is valid in a table's own scan.bounded.mode, but the server rejects
+        it as the statement option, which is why ScanBoundedMode leaves it out (#357). It scans a
+        real Confluent-native table (INFORMATION_SCHEMA reads start no Flink job, so they could
+        skip the option). Submission fails, so this never waits on a compute pool."""
+        with (
+            populated_table_connection.closing_streaming_cursor() as cursor,
+            pytest.raises(
+                OperationalError,
+                match=r"Invalid value for option 'sql\.tables\.scan\.bounded\.mode'",
+            ),
+        ):
+            cursor.execute(
+                f"SELECT c1 FROM {test_table_name}",
+                properties=StatementProperties(scan_bounded_mode="specific-offsets"),
+            )
+
+    @pytest.mark.slow
+    def test_raw_scan_startup_timestamp_mode_without_timestamp_silently_reads_everything(
+        self, populated_table_connection: Connection, test_table_name: str
+    ):
+        """Confluent Cloud accepts a `timestamp` startup mode with no startup timestamp: no error,
+        no warning, nothing filled in, and the scan reads every row. That silent wrong answer is
+        why StatementProperties rejects the combination at construction, and why the CHANGELOG
+        counts that as breaking (#357). A raw dict bypasses the check, so the server answers for
+        itself. It scans a real table: INFORMATION_SCHEMA reads start no Flink job.
+
+        If this starts failing because the server rejects the combination, the construction check
+        is merely failing earlier, and the CHANGELOG entry can say so."""
+        connection = populated_table_connection
+        cursor = connection.streaming_cursor()
+        try:
+            cursor.execute(
+                f"SELECT c1 FROM {test_table_name}",
+                timeout=120,
+                properties={"sql.tables.scan.startup.mode": "timestamp"},
+            )
+            statement = cursor.statement
+            assert statement is not None
+            assert statement.phase is Phase.RUNNING
+            assert statement.warnings == []
+            # Echoed exactly as sent: the server fills in no startup timestamp of its own.
+            assert "sql.tables.scan.startup.timestamp-millis" not in statement.properties
+
+            rows: list = []
+
+            # Can't forward ctx: fetchmany() takes none. Its reads are non-blocking, though.
+            def read_everything(_ctx) -> list | None:
+                rows.extend(cursor.fetchmany(100))
+                values = sorted(row[0] for row in rows)  # type: ignore[index]
+                return values if values == list(range(1, 11)) else None
+
+            poll_until(
+                read_everything,
+                timeout=BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS,
+                on_timeout=lambda: OperationalError(f"read only {rows}, not every row"),
+            )
+        finally:
+            # It runs forever: reap it before the session fixture drops the table.
+            cursor.delete_statement()
+            cursor.close()
+
+    @pytest.mark.slow
+    def test_raw_scan_startup_timestamp_without_timestamp_mode_is_ignored(
+        self, populated_table_connection: Connection, test_table_name: str
+    ):
+        """The converse of the test above: a startup timestamp with no `timestamp` startup mode.
+        Starting an hour from now would read nothing; if every row arrives, the server silently
+        ignored the timestamp. That is why StatementProperties requires the mode for it (#357).
+        A raw dict bypasses that check."""
+        an_hour_from_now = int((datetime.now(UTC) + timedelta(hours=1)).timestamp() * 1000)
+        cursor = populated_table_connection.streaming_cursor()
+        try:
+            _execute_expecting_acceptance(
+                cursor,
+                f"SELECT c1 FROM {test_table_name}",
+                {"sql.tables.scan.startup.timestamp-millis": str(an_hour_from_now)},
+            )
+            rows: list = []
+
+            # Can't forward ctx: fetchmany() takes none. Its reads are non-blocking, though.
+            def read_everything(_ctx) -> list | None:
+                rows.extend(cursor.fetchmany(100))
+                values = sorted(row[0] for row in rows)  # type: ignore[index]
+                return values if values == list(range(1, 11)) else None
+
+            poll_until(
+                read_everything,
+                timeout=BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS,
+                on_timeout=lambda: OperationalError(
+                    f"read only {rows}: was the future startup timestamp honoured?"
+                ),
+            )
+        finally:
+            cursor.delete_statement()
+            cursor.close()
+
+    def test_raw_scan_bounded_timestamp_without_timestamp_mode_is_ignored(
+        self, populated_table_connection: Connection, test_table_name: str
+    ):
+        """The bounded converse: a bounded timestamp with no `timestamp` bounded mode leaves the
+        scan unbounded, so the server silently ignored the timestamp. That is why
+        StatementProperties requires the mode for it (#357). A raw dict bypasses that check."""
+        cursor = populated_table_connection.streaming_cursor()
+        try:
+            _execute_expecting_acceptance(
+                cursor,
+                f"SELECT c1 FROM {test_table_name}",
+                {"sql.tables.scan.bounded.timestamp-millis": "0"},
+            )
+            statement = cursor.statement
+            assert statement is not None
+            assert statement.is_bounded is False, "the bounded timestamp was honoured after all"
+        finally:
+            cursor.delete_statement()
+            cursor.close()
 
     def test_local_time_zone_shifts_naive_timestamp(self, connection: Connection):
         """StatementProperties.local_time_zone changes how a naive TIMESTAMP is rendered.
