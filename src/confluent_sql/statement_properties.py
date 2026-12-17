@@ -98,8 +98,7 @@ class ScanStartupMode(PropertyValue):
     This is Confluent's set, which is deliberately *not* Apache Flink's: Flink additionally offers
     `group-offsets` and defaults to it, whereas Confluent omits it and defaults to
     `earliest-offset`. `timestamp` requires `StatementProperties.scan_startup_timestamp_millis`
-    as well. `specific-offsets` requires `sql.tables.scan.startup.specific-offsets`, which is not
-    modeled; pass it via `extra`.
+    as well, and `specific-offsets` requires `StatementProperties.scan_startup_specific_offsets`.
     """
 
     EARLIEST_OFFSET = "earliest-offset"
@@ -143,6 +142,15 @@ def _to_epoch_millis(moment: EpochMillisLike) -> str:
             moment = moment.replace(tzinfo=UTC)
         return str((moment - _EPOCH) // timedelta(milliseconds=1))
     return str(moment)
+
+
+def _to_specific_offsets(offsets: Mapping[int, int] | str) -> str:
+    """Render partition -> offset pairs to the wire form
+    `partition:0,offset:42;partition:1,offset:300`, in partition order. A str passes through
+    unchecked: caveat emptor."""
+    if isinstance(offsets, str):
+        return offsets
+    return ";".join(f"partition:{p},offset:{o}" for p, o in sorted(offsets.items()))
 
 
 def _to_flink_duration(delta: timedelta) -> str:
@@ -203,6 +211,12 @@ class StatementProperties:
     epoch milliseconds; rendered as epoch milliseconds. The check matters: Confluent Cloud accepts a
     `timestamp` startup mode with no timestamp and silently reads from the beginning."""
 
+    scan_startup_specific_offsets: Mapping[int, int] | str | None = None
+    """`sql.tables.scan.startup.specific-offsets`: where scans begin, per partition, when
+    `scan_startup_mode` is `specific-offsets`, and only then (each requires the other). A mapping of
+    partition to offset (both non-negative ints, at least one pair), copied into a read-only one; or
+    a raw str in the wire form `partition:0,offset:42;partition:1,offset:300`, unchecked."""
+
     scan_bounded_mode: ScanBoundedMode | str | None = None
     """`sql.tables.scan.bounded.mode` (server default: the table's own, normally unbounded):
     overwrites `scan.bounded.mode` for Confluent-native tables in newly created queries, making a
@@ -230,6 +244,7 @@ class StatementProperties:
         Property.STATE_TTL: "state_ttl",
         Property.SCAN_STARTUP_MODE: "scan_startup_mode",
         Property.SCAN_STARTUP_TIMESTAMP_MILLIS: "scan_startup_timestamp_millis",
+        Property.SCAN_STARTUP_SPECIFIC_OFFSETS: "scan_startup_specific_offsets",
         Property.SCAN_BOUNDED_MODE: "scan_bounded_mode",
         Property.SCAN_BOUNDED_TIMESTAMP_MILLIS: "scan_bounded_timestamp_millis",
         Property.LOCAL_TIME_ZONE: "local_time_zone",
@@ -242,19 +257,20 @@ class StatementProperties:
         self._reject_wrong_enum("scan_startup_mode", self.scan_startup_mode, ScanStartupMode)
         self._reject_wrong_enum("scan_bounded_mode", self.scan_bounded_mode, ScanBoundedMode)
         self._reject_wrong_field_types()
-        self._reject_mode_timestamp_mismatch(
-            "scan_startup_mode",
-            self.scan_startup_mode,
-            "scan_startup_timestamp_millis",
-            self.scan_startup_timestamp_millis,
-        )
-        self._reject_mode_timestamp_mismatch(
-            "scan_bounded_mode",
-            self.scan_bounded_mode,
-            "scan_bounded_timestamp_millis",
-            self.scan_bounded_timestamp_millis,
-        )
+        for mode_field, mode_value, payload_field in (
+            ("scan_startup_mode", "timestamp", "scan_startup_timestamp_millis"),
+            ("scan_startup_mode", "specific-offsets", "scan_startup_specific_offsets"),
+            ("scan_bounded_mode", "timestamp", "scan_bounded_timestamp_millis"),
+        ):
+            self._reject_mode_payload_mismatch(mode_field, mode_value, payload_field)
         self._reject_extra_collisions()
+        if isinstance(self.scan_startup_specific_offsets, Mapping):
+            # Read-only copy, like extra below, so the instance stays as frozen as it claims.
+            object.__setattr__(
+                self,
+                "scan_startup_specific_offsets",
+                MappingProxyType(dict(self.scan_startup_specific_offsets)),
+            )
         # Snapshot extra into a read-only mapping so the collision check above can't be voided by
         # mutating extra after construction. object.__setattr__ is the frozen escape hatch.
         object.__setattr__(self, "extra", MappingProxyType(dict(self.extra)))
@@ -302,6 +318,7 @@ class StatementProperties:
             if isinstance(value, bool):
                 raise InterfaceError(f"{name} must be a datetime, an int, or None, got bool")
             self._reject_wrong_type(name, value, (datetime, int), "a datetime, an int, or None")
+        self._reject_specific_offsets_shape()
         self._reject_wrong_type("local_time_zone", self.local_time_zone, str, "a str or None")
         if not isinstance(self.extra, Mapping):
             raise InterfaceError(f"extra must be a mapping, got {type(self.extra).__name__}")
@@ -314,18 +331,41 @@ class StatementProperties:
         if value is not None and not isinstance(value, expected):
             raise InterfaceError(f"{field_name} must be {description}, got {type(value).__name__}")
 
-    @staticmethod
-    def _reject_mode_timestamp_mismatch(
-        mode_field: str, mode: object, timestamp_field: str, timestamp: object
-    ) -> None:
-        """A `timestamp` scan mode and its timestamp field require each other. Compares by wire
-        string, so the enum member and a raw "timestamp" str behave the same."""
-        is_timestamp_mode = mode == "timestamp"
-        if is_timestamp_mode and timestamp is None:
-            raise InterfaceError(f"{mode_field}='timestamp' requires {timestamp_field}")
-        if timestamp is not None and not is_timestamp_mode:
+    def _reject_specific_offsets_shape(self) -> None:
+        """scan_startup_specific_offsets: a raw str (unchecked), or a non-empty mapping of
+        non-negative int partitions to non-negative int offsets (bool, an int subclass, is no
+        partition or offset)."""
+        offsets = self.scan_startup_specific_offsets
+        if offsets is None or isinstance(offsets, str):
+            return
+        if not isinstance(offsets, Mapping):
             raise InterfaceError(
-                f"{timestamp_field} requires {mode_field}='timestamp', got {mode_field}="
+                "scan_startup_specific_offsets must be a mapping of partition to offset, a raw "
+                f"str, or None, got {type(offsets).__name__}"
+            )
+        if not offsets:
+            raise InterfaceError("scan_startup_specific_offsets must name at least one partition")
+        for partition, offset in offsets.items():
+            for what, value in (("partition", partition), ("offset", offset)):
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise InterfaceError(
+                        f"scan_startup_specific_offsets {what}s must be non-negative ints, "
+                        f"got {value!r}"
+                    )
+
+    def _reject_mode_payload_mismatch(
+        self, mode_field: str, mode_value: str, payload_field: str
+    ) -> None:
+        """A scan mode value that needs a payload, and that payload's field, require each other.
+        Compares by wire string, so the enum member and the raw str behave the same."""
+        mode = getattr(self, mode_field)
+        payload = getattr(self, payload_field)
+        is_that_mode = mode == mode_value
+        if is_that_mode and payload is None:
+            raise InterfaceError(f"{mode_field}='{mode_value}' requires {payload_field}")
+        if payload is not None and not is_that_mode:
+            raise InterfaceError(
+                f"{payload_field} requires {mode_field}='{mode_value}', got {mode_field}="
                 + ("None" if mode is None else f"'{mode}'")
             )
 
@@ -354,6 +394,10 @@ class StatementProperties:
         if self.scan_startup_timestamp_millis is not None:
             props[Property.SCAN_STARTUP_TIMESTAMP_MILLIS] = _to_epoch_millis(
                 self.scan_startup_timestamp_millis
+            )
+        if self.scan_startup_specific_offsets is not None:
+            props[Property.SCAN_STARTUP_SPECIFIC_OFFSETS] = _to_specific_offsets(
+                self.scan_startup_specific_offsets
             )
         if self.scan_bounded_mode is not None:
             props[Property.SCAN_BOUNDED_MODE] = self.scan_bounded_mode

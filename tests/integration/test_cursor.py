@@ -1,6 +1,7 @@
 import logging
 import re
 import time
+from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -29,6 +30,45 @@ SINGLE_COLUMN_QUERY = "SELECT 42 as answer FROM `INFORMATION_SCHEMA`.`TABLES`"
 BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS = 120
 """How long a scan_bounded_mode-bounded streaming SELECT over the fixture table gets to reach
 COMPLETED after its rows are read. Generous for the cold compute-pool start (#227)."""
+
+
+BATCH_A_IDS = [1, 2, 3]
+BATCH_B_IDS = [101, 102, 103]
+
+
+@pytest.fixture(scope="module")
+def two_batch_table(
+    connection: Connection, filtered_username: str, worker_id: str
+) -> Generator[tuple[str, datetime], None, None]:
+    """A table written in two separate snapshot INSERTs, batch A then batch B, and a cut moment
+    between them: halfway from A's latest record timestamp to B's earliest, both read back from
+    `$rowtime`. The cut therefore comes from Kafka's own clock, never the client's. Yields
+    (table name, cut)."""
+    table = f"pytest_two_batch_{filtered_username}_{worker_id}_{uuid4().hex[:8]}"
+    with connection.closing_cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (id INT)")
+    try:
+        for ids in (BATCH_A_IDS, BATCH_B_IDS):
+            with connection.closing_cursor() as cursor:
+                values = ", ".join(f"({i})" for i in ids)
+                cursor.execute(f"INSERT INTO {table} VALUES {values}")
+
+        with connection.closing_cursor() as cursor:
+            cursor.execute(f"SELECT id, $rowtime AS ts FROM {table}")
+            stamps: dict[object, datetime] = {}
+            for row in cursor.fetchall():
+                row_id, stamp = row[0], row[1]  # type: ignore[index]
+                # $rowtime is TIMESTAMP_LTZ, decoded as an aware UTC datetime.
+                assert isinstance(stamp, datetime) and stamp.tzinfo is not None, row
+                stamps[row_id] = stamp
+        a_latest = max(stamps[i] for i in BATCH_A_IDS)
+        b_earliest = min(stamps[i] for i in BATCH_B_IDS)
+        # Two ms at least, so the cut still falls strictly between the batches once floored to ms.
+        assert b_earliest - a_latest >= timedelta(milliseconds=2), stamps
+        yield table, a_latest + (b_earliest - a_latest) / 2
+    finally:
+        with connection.closing_cursor() as cursor:
+            cursor.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 def _execute_expecting_acceptance(cursor: Cursor, sql: str, properties: dict) -> None:
@@ -284,6 +324,49 @@ class TestCursor:
             )
         finally:
             # Reap it either way before the session-scoped table fixture drops the table.
+            cursor.delete_statement()
+            cursor.close()
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize(
+        ("cut_with", "expected_ids"),
+        [
+            pytest.param("startup", BATCH_B_IDS, id="startup-after-cut"),
+            pytest.param("bounded", BATCH_A_IDS, id="bounded-before-cut"),
+        ],
+    )
+    def test_scan_timestamp_cuts_at_the_given_moment(
+        self,
+        connection: Connection,
+        two_batch_table: tuple[str, datetime],
+        cut_with: str,
+        expected_ids: list[int],
+    ):
+        """The `*.timestamp-millis` fields really cut the scan where they say (#357). Over a table
+        written in two batches, a startup timestamp at the cut sees only the later batch, and a
+        bounded timestamp at the cut sees only the earlier one. (The startup case is also bounded
+        at the latest offset, so it finishes and fetchall() works.)"""
+        table, cut = two_batch_table
+        if cut_with == "startup":
+            properties = StatementProperties(
+                scan_startup_mode=ScanStartupMode.TIMESTAMP,
+                scan_startup_timestamp_millis=cut,
+                scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
+            )
+        else:
+            properties = StatementProperties(
+                scan_bounded_mode=ScanBoundedMode.TIMESTAMP, scan_bounded_timestamp_millis=cut
+            )
+
+        cursor = connection.streaming_cursor()
+        try:
+            cursor.execute(f"SELECT id FROM {table}", timeout=120, properties=properties)
+            statement = cursor.statement
+            assert statement is not None
+            assert statement.is_bounded is True
+            ids = sorted(row[0] for row in cursor.fetchall())  # type: ignore[index]
+            assert ids == expected_ids
+        finally:
             cursor.delete_statement()
             cursor.close()
 
