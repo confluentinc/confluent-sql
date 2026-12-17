@@ -31,6 +31,18 @@ BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS = 120
 COMPLETED after its rows are read. Generous for the cold compute-pool start (#227)."""
 
 
+def _execute_expecting_acceptance(cursor: Cursor, sql: str, properties: dict) -> None:
+    """Execute a statement whose raw properties the server might reject, turning a rejection into
+    a failure that says what it means: that half of the StatementProperties cross-check only fails
+    earlier, so the CHANGELOG need not count it as breaking."""
+    try:
+        cursor.execute(sql, timeout=120, properties=properties)
+    except OperationalError as e:
+        pytest.fail(
+            f"server rejected {properties}, so the construction check only fails earlier: {e}"
+        )
+
+
 class TestCursor:
     def test_cursor_metadata(self, cursor: Cursor):
         # 'Cursor.execute' defaults to snapshot queries
@@ -336,6 +348,61 @@ class TestCursor:
             )
         finally:
             # It runs forever: reap it before the session fixture drops the table.
+            cursor.delete_statement()
+            cursor.close()
+
+    @pytest.mark.slow
+    def test_raw_scan_startup_timestamp_without_timestamp_mode_is_ignored(
+        self, populated_table_connection: Connection, test_table_name: str
+    ):
+        """The converse of the test above: a startup timestamp with no `timestamp` startup mode.
+        Starting an hour from now would read nothing; if every row arrives, the server silently
+        ignored the timestamp. That is why StatementProperties requires the mode for it (#357).
+        A raw dict bypasses that check."""
+        an_hour_from_now = int((datetime.now(UTC) + timedelta(hours=1)).timestamp() * 1000)
+        cursor = populated_table_connection.streaming_cursor()
+        try:
+            _execute_expecting_acceptance(
+                cursor,
+                f"SELECT c1 FROM {test_table_name}",
+                {"sql.tables.scan.startup.timestamp-millis": str(an_hour_from_now)},
+            )
+            rows: list = []
+
+            # Can't forward ctx: fetchmany() takes none. Its reads are non-blocking, though.
+            def read_everything(_ctx) -> list | None:
+                rows.extend(cursor.fetchmany(100))
+                values = sorted(row[0] for row in rows)  # type: ignore[index]
+                return values if values == list(range(1, 11)) else None
+
+            poll_until(
+                read_everything,
+                timeout=BOUNDED_SCAN_COMPLETION_TIMEOUT_SECS,
+                on_timeout=lambda: OperationalError(
+                    f"read only {rows}: was the future startup timestamp honoured?"
+                ),
+            )
+        finally:
+            cursor.delete_statement()
+            cursor.close()
+
+    def test_raw_scan_bounded_timestamp_without_timestamp_mode_is_ignored(
+        self, populated_table_connection: Connection, test_table_name: str
+    ):
+        """The bounded converse: a bounded timestamp with no `timestamp` bounded mode leaves the
+        scan unbounded, so the server silently ignored the timestamp. That is why
+        StatementProperties requires the mode for it (#357). A raw dict bypasses that check."""
+        cursor = populated_table_connection.streaming_cursor()
+        try:
+            _execute_expecting_acceptance(
+                cursor,
+                f"SELECT c1 FROM {test_table_name}",
+                {"sql.tables.scan.bounded.timestamp-millis": "0"},
+            )
+            statement = cursor.statement
+            assert statement is not None
+            assert statement.is_bounded is False, "the bounded timestamp was honoured after all"
+        finally:
             cursor.delete_statement()
             cursor.close()
 
