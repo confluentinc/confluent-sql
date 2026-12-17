@@ -4,7 +4,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from confluent_sql import Cursor, InterfaceError, Property, StatementProperties
+from confluent_sql import (
+    Cursor,
+    InterfaceError,
+    Property,
+    ScanBoundedMode,
+    StatementProperties,
+)
 from confluent_sql.connection import Connection
 from confluent_sql.exceptions import (
     ComputePoolExhaustedError,
@@ -78,6 +84,26 @@ class TestExecute:
         mock_connection_cursor.execute("SELECT 1 AS col")
 
         delete_statement_spy.assert_called_once()
+
+    def test_snapshot_scan_refusal_leaves_prior_statement_alone(
+        self, mock_connection_cursor: Cursor, mocker
+    ):
+        """A snapshot cursor refuses scan fields before touching its previous statement: the
+        refusal is a caller error, so it must not cost them the statement they already have."""
+        mock_connection_cursor._statement = prior_statement = mocker.Mock()
+        prior_statement.is_deletable = True
+        prior_statement.is_deleted = False
+        delete_statement_spy = mocker.spy(mock_connection_cursor, "delete_statement")
+
+        with pytest.raises(InterfaceError, match="scan options are streaming-only"):
+            mock_connection_cursor.execute(
+                "SELECT 1",
+                properties=StatementProperties(scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET),
+            )
+
+        delete_statement_spy.assert_not_called()
+        assert mock_connection_cursor._statement is prior_statement
+        mock_connection_cursor._connection._execute_statement.assert_not_called()  # type: ignore
 
     def test_execute_prior_unbounded_statement_logs_warning(
         self, mock_connection_cursor: Cursor, mocker

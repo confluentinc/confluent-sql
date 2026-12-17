@@ -293,9 +293,13 @@ class Cursor(Generic[RowT_co]):
         if not statement_text.strip():
             raise ProgrammingError("SQL statement cannot be empty")
 
-        # A dry-run is answered in the POST response and never stored server-side, which doesn't
-        # fit the cursor's submit / poll / fetch / delete lifecycle.
-        dry_run = validate_properties_dict(properties).get(Property.DRY_RUN, False)
+        # Validate before touching the previous statement: a caller error (such as scan fields on
+        # a snapshot cursor) must not cost them the statement they already have. A dry-run is
+        # answered in the POST response and never stored server-side, which doesn't fit the
+        # cursor's submit / poll / fetch / delete lifecycle.
+        dry_run = validate_properties_dict(properties, execution_mode=self._execution_mode).get(
+            Property.DRY_RUN, False
+        )
         if str(dry_run).lower() == "true":
             raise InterfaceError(
                 f"Cursor.execute() does not support '{Property.DRY_RUN}'; use"
