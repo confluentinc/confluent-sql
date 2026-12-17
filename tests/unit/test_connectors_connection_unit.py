@@ -16,27 +16,7 @@ from confluent_sql.exceptions import (
     RequestTimeoutError,
 )
 from confluent_sql.service_client import StatusExceptions, apply_status_policy
-
-
-def _ok_response(body: dict | None = None, status_code: int = 200) -> Mock:
-    """A success response whose raise_for_status() is a no-op and .json() returns body."""
-    response = Mock()
-    response.status_code = status_code
-    response.raise_for_status = Mock()
-    response.json = Mock(return_value=body or {})
-    return response
-
-
-def _error_response(status_code: int) -> Mock:
-    """A response whose raise_for_status() raises an HTTPStatusError of the given code."""
-    response = Mock()
-    response.status_code = status_code
-    inner = Mock()
-    inner.status_code = status_code
-    response.raise_for_status = Mock(
-        side_effect=httpx.HTTPStatusError("boom", request=Mock(), response=inner)
-    )
-    return response
+from tests.conftest import error_response, ok_response
 
 
 def _create_config() -> dict:
@@ -147,11 +127,11 @@ class TestWaitsHandRequestsTheirCtx:
 
     def test_state_wait_polls(self, no_sleep) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("read", _ok_response(_read_body()))
+        ctx.queue("read", ok_response(_read_body()))
         ctx.queue(
             "status",
-            _ok_response(_status_body("PROVISIONING")),
-            _ok_response(_status_body("RUNNING")),
+            ok_response(_status_body("PROVISIONING")),
+            ok_response(_status_body("RUNNING")),
         )
 
         _api(ctx)._wait_for_state("MyDatagen", ConnectorState.RUNNING, 30)
@@ -162,7 +142,7 @@ class TestWaitsHandRequestsTheirCtx:
 
     def test_removal_wait_polls(self, no_sleep) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("read", _error_response(404))
+        ctx.queue("read", error_response(404))
 
         _api(ctx)._wait_for_removal("MyDatagen", 30)
 
@@ -181,11 +161,11 @@ class TestConnectorApiCreate:
 
     def test_blocks_until_running(self, no_sleep) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("create", _ok_response(_read_body(), status_code=201))
+        ctx.queue("create", ok_response(_read_body(), status_code=201))
         ctx.queue(
             "status",
-            _ok_response(_status_body("PROVISIONING")),
-            _ok_response(_status_body("RUNNING")),
+            ok_response(_status_body("PROVISIONING")),
+            ok_response(_status_body("RUNNING")),
         )
         api = _api(ctx)
 
@@ -196,8 +176,8 @@ class TestConnectorApiCreate:
 
     def test_wait_false_does_exactly_one_status_read(self, no_sleep) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("create", _ok_response(_read_body(), status_code=201))
-        ctx.queue("status", _ok_response(_status_body("PROVISIONING")))
+        ctx.queue("create", ok_response(_read_body(), status_code=201))
+        ctx.queue("status", ok_response(_status_body("PROVISIONING")))
         api = _api(ctx)
 
         connector = api.create("MyDatagen", config=_create_config(), wait_for_running=False)
@@ -208,8 +188,8 @@ class TestConnectorApiCreate:
 
     def test_already_running_returns_without_polling(self, no_sleep) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("create", _ok_response(_read_body(), status_code=201))
-        ctx.queue("status", _ok_response(_status_body("RUNNING")))
+        ctx.queue("create", ok_response(_read_body(), status_code=201))
+        ctx.queue("status", ok_response(_status_body("RUNNING")))
         api = _api(ctx)
 
         connector = api.create("MyDatagen", config=_create_config())
@@ -220,7 +200,7 @@ class TestConnectorApiCreate:
 
     def test_409_raises_already_exists(self) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("create", _error_response(409))
+        ctx.queue("create", error_response(409))
         api = _api(ctx)
 
         with pytest.raises(ConnectorAlreadyExistsError) as exc:
@@ -230,12 +210,12 @@ class TestConnectorApiCreate:
     def test_timed_out_status_poll_is_retried(self, no_sleep) -> None:
         """A slow /status poll while waiting for RUNNING is 'no news yet', not a failure (#236)."""
         ctx = FakeControlPlane()
-        ctx.queue("create", _ok_response(_read_body(), status_code=201))
+        ctx.queue("create", ok_response(_read_body(), status_code=201))
         ctx.queue(
             "status",
-            _ok_response(_status_body("PROVISIONING")),
+            ok_response(_status_body("PROVISIONING")),
             RequestTimeoutError("error sending request: ReadTimeout: slow"),
-            _ok_response(_status_body("RUNNING")),
+            ok_response(_status_body("RUNNING")),
         )
 
         connector = _api(ctx).create("MyDatagen", config=_create_config())
@@ -247,11 +227,11 @@ class TestConnectorApiCreate:
         """The initial /status read after a successful POST is part of the budgeted wait (#236):
         one slow response must neither abort the create nor re-issue the POST."""
         ctx = FakeControlPlane()
-        ctx.queue("create", _ok_response(_read_body(), status_code=201))
+        ctx.queue("create", ok_response(_read_body(), status_code=201))
         ctx.queue(
             "status",
             RequestTimeoutError("error sending request: ReadTimeout: slow"),
-            _ok_response(_status_body("RUNNING")),
+            ok_response(_status_body("RUNNING")),
         )
 
         connector = _api(ctx).create("MyDatagen", config=_create_config())
@@ -266,8 +246,8 @@ class TestConnectorApiCreate:
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None] * 2))
         slow = RequestTimeoutError("error sending request: ReadTimeout: slow")
         ctx = FakeControlPlane()
-        ctx.queue("create", _ok_response(_read_body(), status_code=201))
-        ctx.queue("status", _ok_response(_status_body("PROVISIONING")), slow, slow)
+        ctx.queue("create", ok_response(_read_body(), status_code=201))
+        ctx.queue("status", ok_response(_status_body("PROVISIONING")), slow, slow)
 
         with pytest.raises(OperationalError, match="did not reach") as exc:
             _api(ctx).create("MyDatagen", config=_create_config())
@@ -276,10 +256,10 @@ class TestConnectorApiCreate:
 
     def test_failed_state_raises_with_trace(self, no_sleep) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("create", _ok_response(_read_body(), status_code=201))
+        ctx.queue("create", ok_response(_read_body(), status_code=201))
         ctx.queue(
             "status",
-            _ok_response(_status_body("FAILED", trace="java.lang.RuntimeException: nope")),
+            ok_response(_status_body("FAILED", trace="java.lang.RuntimeException: nope")),
         )
         api = _api(ctx)
 
@@ -289,8 +269,8 @@ class TestConnectorApiCreate:
     def test_timeout_raises(self, mocker) -> None:
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         ctx = FakeControlPlane()
-        ctx.queue("create", _ok_response(_read_body(), status_code=201))
-        ctx.queue("status", _ok_response(_status_body("PROVISIONING")))
+        ctx.queue("create", ok_response(_read_body(), status_code=201))
+        ctx.queue("status", ok_response(_status_body("PROVISIONING")))
         api = _api(ctx)
 
         with pytest.raises(OperationalError, match="did not reach RUNNING"):
@@ -302,8 +282,8 @@ class TestConnectorApiGet:
 
     def test_merges_read_and_status(self) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("read", _ok_response(_read_body()))
-        ctx.queue("status", _ok_response(_status_body("RUNNING")))
+        ctx.queue("read", ok_response(_read_body()))
+        ctx.queue("status", ok_response(_status_body("RUNNING")))
         api = _api(ctx)
 
         connector = api.get("MyDatagen")
@@ -313,8 +293,8 @@ class TestConnectorApiGet:
 
     def test_path_carries_env_cluster_and_name(self) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("read", _ok_response(_read_body()))
-        ctx.queue("status", _ok_response(_status_body("RUNNING")))
+        ctx.queue("read", ok_response(_read_body()))
+        ctx.queue("status", ok_response(_status_body("RUNNING")))
         api = _api(ctx)
 
         api.get("MyDatagen")
@@ -326,7 +306,7 @@ class TestConnectorApiGet:
 
     def test_404_raises_not_found_without_status_call(self) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("read", _error_response(404))
+        ctx.queue("read", error_response(404))
         api = _api(ctx)
 
         with pytest.raises(ConnectorNotFoundError) as exc:
@@ -337,8 +317,8 @@ class TestConnectorApiGet:
     def test_status_404_after_successful_read_raises_not_found(self) -> None:
         # A connector deleted between the base read and the /status read: status 404s.
         ctx = FakeControlPlane()
-        ctx.queue("read", _ok_response(_read_body()))
-        ctx.queue("status", _error_response(404))
+        ctx.queue("read", ok_response(_read_body()))
+        ctx.queue("status", error_response(404))
         api = _api(ctx)
 
         with pytest.raises(ConnectorNotFoundError) as exc:
@@ -351,8 +331,8 @@ class TestConnectorApiDelete:
 
     def test_blocks_until_gone(self, no_sleep) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("delete", _ok_response())
-        ctx.queue("read", _error_response(404))
+        ctx.queue("delete", ok_response())
+        ctx.queue("read", error_response(404))
         api = _api(ctx)
 
         assert api.delete("MyDatagen") is None
@@ -360,7 +340,7 @@ class TestConnectorApiDelete:
 
     def test_404_raises_not_found(self) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("delete", _error_response(404))
+        ctx.queue("delete", error_response(404))
         api = _api(ctx)
 
         with pytest.raises(ConnectorNotFoundError) as exc:
@@ -371,13 +351,13 @@ class TestConnectorApiDelete:
         """Both the unpaced first probe and a paced poll may time out once (#236): the DELETE
         already succeeded, so each is 'no news yet' and the wait carries on to the 404."""
         ctx = FakeControlPlane()
-        ctx.queue("delete", _ok_response())
+        ctx.queue("delete", ok_response())
         ctx.queue(
             "read",
             RequestTimeoutError("error sending request: ReadTimeout: slow"),
-            _ok_response(_read_body()),
+            ok_response(_read_body()),
             RequestTimeoutError("error sending request: ReadTimeout: slow"),
-            _error_response(404),
+            error_response(404),
         )
         api = _api(ctx)
 
@@ -389,7 +369,7 @@ class TestConnectorApiDelete:
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([None]))
         slow = RequestTimeoutError("error sending request: ReadTimeout: slow")
         ctx = FakeControlPlane()
-        ctx.queue("delete", _ok_response())
+        ctx.queue("delete", ok_response())
         ctx.queue("read", slow, slow)
 
         with pytest.raises(OperationalError, match="was not removed within") as exc:
@@ -400,8 +380,8 @@ class TestConnectorApiDelete:
     def test_polls_through_a_still_present_read_until_gone(self, no_sleep) -> None:
         # The connector is still readable on the first poll, then 404s on the second.
         ctx = FakeControlPlane()
-        ctx.queue("delete", _ok_response())
-        ctx.queue("read", _ok_response(_read_body()), _error_response(404))
+        ctx.queue("delete", ok_response())
+        ctx.queue("read", ok_response(_read_body()), error_response(404))
         api = _api(ctx)
 
         api.delete("MyDatagen")
@@ -410,7 +390,7 @@ class TestConnectorApiDelete:
 
     def test_wait_false_skips_polling(self, no_sleep) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("delete", _ok_response())
+        ctx.queue("delete", ok_response())
         api = _api(ctx)
 
         api.delete("MyDatagen", wait_for_removal=False)
@@ -421,9 +401,9 @@ class TestConnectorApiDelete:
     def test_removal_timeout_raises(self, mocker) -> None:
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         ctx = FakeControlPlane()
-        ctx.queue("delete", _ok_response())
-        ctx.queue("read", _ok_response(_read_body()))
-        ctx.queue("status", _ok_response(_status_body("RUNNING")))
+        ctx.queue("delete", ok_response())
+        ctx.queue("read", ok_response(_read_body()))
+        ctx.queue("status", ok_response(_status_body("RUNNING")))
         api = _api(ctx)
 
         with pytest.raises(OperationalError, match="was not removed"):
@@ -438,9 +418,9 @@ class TestConnectorApiDelete:
         )
         sleeper = mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         ctx = FakeControlPlane()
-        ctx.queue("delete", _ok_response())
-        ctx.queue("read", _ok_response(_read_body()))
-        ctx.queue("status", _ok_response(_status_body("RUNNING")))
+        ctx.queue("delete", ok_response())
+        ctx.queue("read", ok_response(_read_body()))
+        ctx.queue("status", ok_response(_status_body("RUNNING")))
 
         with pytest.raises(OperationalError):
             _api(ctx).delete("MyDatagen", timeout=5)
@@ -470,9 +450,9 @@ class TestConnectorApiActions:
         self, action, method, suffix, target, transient, wait_kwarg, no_sleep
     ) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("action", _ok_response(status_code=202))
-        ctx.queue("read", _ok_response(_read_body()))
-        ctx.queue("status", _ok_response(_status_body(target)))
+        ctx.queue("action", ok_response(status_code=202))
+        ctx.queue("read", ok_response(_read_body()))
+        ctx.queue("status", ok_response(_status_body(target)))
         api = _api(ctx)
 
         getattr(api, action)("MyDatagen")
@@ -492,12 +472,12 @@ class TestConnectorApiActions:
         self, action, method, suffix, target, transient, wait_kwarg, no_sleep
     ) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("action", _ok_response(status_code=202))
-        ctx.queue("read", _ok_response(_read_body()))
+        ctx.queue("action", ok_response(status_code=202))
+        ctx.queue("read", ok_response(_read_body()))
         ctx.queue(
             "status",
-            _ok_response(_status_body(transient)),
-            _ok_response(_status_body(target)),
+            ok_response(_status_body(transient)),
+            ok_response(_status_body(target)),
         )
         api = _api(ctx)
 
@@ -533,9 +513,9 @@ class TestConnectorApiActions:
         already read is not read again."""
         slow = RequestTimeoutError("error sending request: ReadTimeout: slow")
         ctx = FakeControlPlane()
-        ctx.queue("action", _ok_response(status_code=202))
-        reads: list[Mock | Exception] = [_ok_response(_read_body())]
-        statuses: list[Mock | Exception] = [_ok_response(_status_body(target))]
+        ctx.queue("action", ok_response(status_code=202))
+        reads: list[Mock | Exception] = [ok_response(_read_body())]
+        statuses: list[Mock | Exception] = [ok_response(_status_body(target))]
         (reads if slow_key == "read" else statuses).insert(0, slow)
         ctx.queue("read", *reads)
         ctx.queue("status", *statuses)
@@ -555,9 +535,9 @@ class TestConnectorApiActions:
         self, action, method, suffix, target, transient, wait_kwarg, no_sleep
     ) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("action", _ok_response(status_code=202))
-        ctx.queue("read", _ok_response(_read_body()))
-        ctx.queue("status", _ok_response(_status_body(transient)))
+        ctx.queue("action", ok_response(status_code=202))
+        ctx.queue("read", ok_response(_read_body()))
+        ctx.queue("status", ok_response(_status_body(transient)))
         api = _api(ctx)
 
         connector = getattr(api, action)("MyDatagen", **{wait_kwarg: False})
@@ -575,7 +555,7 @@ class TestConnectorApiActions:
         self, action, method, suffix, target, transient, wait_kwarg
     ) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("action", _error_response(404))
+        ctx.queue("action", error_response(404))
         api = _api(ctx)
 
         with pytest.raises(ConnectorNotFoundError) as exc:
@@ -591,11 +571,11 @@ class TestConnectorApiActions:
         self, action, method, suffix, target, transient, wait_kwarg, no_sleep
     ) -> None:
         ctx = FakeControlPlane()
-        ctx.queue("action", _ok_response(status_code=202))
-        ctx.queue("read", _ok_response(_read_body()))
+        ctx.queue("action", ok_response(status_code=202))
+        ctx.queue("read", ok_response(_read_body()))
         ctx.queue(
             "status",
-            _ok_response(_status_body("FAILED", trace="java.lang.RuntimeException: nope")),
+            ok_response(_status_body("FAILED", trace="java.lang.RuntimeException: nope")),
         )
         api = _api(ctx)
 
@@ -612,9 +592,9 @@ class TestConnectorApiActions:
     ) -> None:
         mocker.patch("confluent_sql.polling.sleep_with_backoff", return_value=iter([]))
         ctx = FakeControlPlane()
-        ctx.queue("action", _ok_response(status_code=202))
-        ctx.queue("read", _ok_response(_read_body()))
-        ctx.queue("status", _ok_response(_status_body(transient)))
+        ctx.queue("action", ok_response(status_code=202))
+        ctx.queue("read", ok_response(_read_body()))
+        ctx.queue("status", ok_response(_status_body(transient)))
         api = _api(ctx)
 
         with pytest.raises(OperationalError, match=f"did not reach {target}"):
@@ -649,7 +629,7 @@ class TestConnectorApiErrors:
     def _failing(self, key: str, response: httpx.Response) -> FakeControlPlane:
         ctx = FakeControlPlane()
         if key == "status":  # `get` reads the base spec first, so let that succeed
-            ctx.queue("read", _ok_response(_read_body()))
+            ctx.queue("read", ok_response(_read_body()))
         ctx.queue(key, response)
         return ctx
 

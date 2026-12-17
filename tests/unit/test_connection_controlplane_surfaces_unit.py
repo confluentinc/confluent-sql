@@ -193,14 +193,14 @@ class TestSurfaceResponseLogging:
         assert (SECRET_BODY in caplog.text) is (surface is not ControlPlaneSurface.ARTIFACTS)
 
 
-GLOBAL_ONLY_SURFACES = [ControlPlaneSurface.CMK, ControlPlaneSurface.ORGANIZATION]
+LOOKUP_SURFACES = [ControlPlaneSurface.CMK, ControlPlaneSurface.ORGANIZATION]
 
 
-class TestGlobalOnlySurfaces:
-    """The CMK and organization lookups take the global key (or an oauth login) only; a dedicated
-    key, however valid for its own surface, never authenticates them."""
+class TestLookupSurfaces:
+    """The CMK and organization lookups take a global key or the cloud (resource management) pair,
+    never a Tableflow or Connect one, however valid for its own surface."""
 
-    @pytest.mark.parametrize("surface", GLOBAL_ONLY_SURFACES)
+    @pytest.mark.parametrize("surface", LOOKUP_SURFACES)
     def test_global_key_authenticates(self, surface) -> None:
         conn = _connect(global_api_key="gk", global_api_secret="gs")
         requests = _record_requests(conn)
@@ -209,12 +209,21 @@ class TestGlobalOnlySurfaces:
 
         assert requests[0].headers["Authorization"] == _basic("gk", "gs")
 
-    @pytest.mark.parametrize("surface", GLOBAL_ONLY_SURFACES)
-    def test_dedicated_keys_alone_do_not_authenticate(self, surface) -> None:
-        conn = _connect()  # tableflow/connect/cloud pairs, but no global key
+    @pytest.mark.parametrize("surface", LOOKUP_SURFACES)
+    def test_cloud_key_authenticates(self, surface) -> None:
+        conn = _connect()
+        requests = _record_requests(conn)
+
+        conn._controlplane_request(surface, "/x")
+
+        assert requests[0].headers["Authorization"] == _basic(*KEYS[ControlPlaneSurface.ARTIFACTS])
+
+    @pytest.mark.parametrize("surface", LOOKUP_SURFACES)
+    def test_other_dedicated_keys_alone_do_not_authenticate(self, surface) -> None:
+        conn = _connect(cloud_api_key="", cloud_api_secret="")  # tableflow/connect, no cloud key
 
         assert conn._credentials.for_surface(ControlPlaneSurface.TABLEFLOW) is not None
-        with pytest.raises(ProgrammingError, match="global API key"):
+        with pytest.raises(ProgrammingError, match="global API key or a cloud_api_key"):
             conn._credentials.for_surface(surface)
 
 

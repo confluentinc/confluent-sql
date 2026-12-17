@@ -11,19 +11,22 @@ but never asked to send.
 from __future__ import annotations
 
 import dataclasses
+from functools import partial
 from unittest.mock import patch
 
 import httpx
 import pytest
 
-from confluent_sql import InterfaceError, InternalError
+from confluent_sql import InterfaceError, InternalError, ProgrammingError
 from confluent_sql.connect_options import DEFAULT_TIMEOUTS, Timeouts
 from confluent_sql.credentials import AuthMethod, ConnectionCredentials, KeyPair, KeyScope
 from confluent_sql.transport import (
     CLOUD_INFERENCE_HINT,
     DEFAULT_CONTROLPLANE_ENDPOINT,
+    CloudScope,
     ConnectionTransport,
     flink_endpoint_for,
+    resolve_cloud_scope,
     resolve_flink_endpoint,
 )
 
@@ -338,3 +341,67 @@ class TestClose:
 
         transport.close()
         transport.close()
+
+
+_resolve = partial(resolve_cloud_scope, subject="Artifacts")
+
+
+class TestResolveCloudScope:
+    """Cloud/region come from connect()'s arguments (even alongside an explicit endpoint), else
+    from a standard Flink endpoint; ProgrammingError if neither works."""
+
+    PRIVATE_LINK = "https://flink.dom123.us-east-2.aws.private.confluent.cloud"
+
+    def test_cloud_is_uppercased_for_the_api(self) -> None:
+        assert _resolve("aws", "us-east-2", "") == CloudScope("AWS", "us-east-2")
+
+    def test_recovered_from_standard_flink_endpoint(self) -> None:
+        scope = _resolve("", "", "https://flink.eu-west-1.gcp.confluent.cloud")
+        assert scope == CloudScope("GCP", "eu-west-1")
+
+    def test_explicit_cloud_arguments_win_over_endpoint_parse(self) -> None:
+        scope = _resolve("aws", "us-east-2", "https://flink.eu-west-1.gcp.confluent.cloud")
+        assert scope == CloudScope("AWS", "us-east-2")
+
+    def test_private_link_endpoint_uses_explicit_cloud_arguments(self) -> None:
+        assert _resolve("aws", "us-east-2", self.PRIVATE_LINK) == CloudScope("AWS", "us-east-2")
+
+    def test_endpoint_host_is_matched_case_insensitively(self) -> None:
+        scope = _resolve("", "", "https://FLINK.EU-West-1.GCP.confluent.cloud")
+        assert scope == CloudScope("GCP", "eu-west-1")
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "https://flink.internal.example.com",
+            PRIVATE_LINK,
+            "https://flink.us/east.aws.confluent.cloud",
+            "https://flink.us-east-2.aws.confluent.cloud?x=y",
+            "https://flink.us-east-2.aws.confluent.cloud/path",
+            "https://flink.us_east.aws.confluent.cloud",
+            "https://flink.us-east-2.aws.confluent.cloud.example.com",
+            "https://flink.us-east-2.aws.confluent.cloud\n",
+        ],
+        ids=[
+            "custom-host",
+            "private-link",
+            "slash-in-label",
+            "query-string",
+            "path",
+            "underscore",
+            "extra-host-suffix",
+            "trailing-newline",
+        ],
+    )
+    def test_unrecoverable_endpoint_raises(self, endpoint: str) -> None:
+        with pytest.raises(ProgrammingError, match="cloud_provider and cloud_region"):
+            _resolve("", "", endpoint)
+
+    @pytest.mark.parametrize(("cloud", "region"), [("aws", ""), ("", "us-east-2")])
+    def test_half_supplied_arguments_fall_back_to_the_endpoint(self, cloud, region) -> None:
+        scope = _resolve(cloud, region, "https://flink.eu-west-1.gcp.confluent.cloud")
+        assert scope == CloudScope("GCP", "eu-west-1")
+
+    def test_none_arguments_are_treated_as_absent(self) -> None:
+        with pytest.raises(ProgrammingError, match="cloud_provider and cloud_region"):
+            _resolve(None, None, "https://flink.internal.example.com")
