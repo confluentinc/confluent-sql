@@ -1814,12 +1814,11 @@ class TestStreamingQueries:
 
         This test verifies that bounded queries submitted in streaming mode with changelog
         semantics (non-append-only) are properly handled. The query uses aggregation on
-        static data (not from streaming sources), resulting in a bounded statement that
-        must complete before results are available.
+        static data (not from streaming sources), resulting in a bounded statement.
 
-        The fix ensures that _wait_for_statement_ready() waits for bounded non-append-only
-        statements to reach a terminal phase before considering them ready, preventing
-        "Statement is not ready for result fetching" race conditions.
+        Like any query with a result schema, it is ready at RUNNING (#357), so execute() may
+        return before it completes; the changelog compressor follows it to its final answer.
+        (The fetch-readiness matrix's row 5a is the same shape.)
         """
         cursor: Cursor | None = None
         try:
