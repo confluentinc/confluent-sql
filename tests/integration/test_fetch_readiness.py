@@ -45,7 +45,7 @@ pytestmark = [pytest.mark.fetch_readiness, pytest.mark.slow]
 
 EXECUTE_TIMEOUT_SECS = 120
 """Every execute() here: generous for a cold compute-pool start over a suite-created table
-(#227, #231), yet short enough that an expected failure (row 5b today) costs minutes, not a hang."""
+(#227, #231), yet short enough that a readiness regression costs minutes, not a hang."""
 
 READ_TIMEOUT_SECS = 180
 """How long a case gets, after execute() returns, to read its full answer or see its side effect.
@@ -219,14 +219,8 @@ BIG_SAMPLED_ROWS = [(n,) for n in range(0, BIG_TABLE_ROWS, 1000)]
 class _ReadableTooLate(AssertionError):
     """A query became readable later than its case requires: execute() returned past the expected
     phase, or its first rows were served after RUNNING. Raised only once the traits, schema and
-    results have all checked out, so it's the one failure 5b's xfail accepts."""
+    results have all checked out, so a readiness regression is told apart from a wrong answer."""
 
-
-XFAIL_UNTIL_CLAUSE_REMOVED = pytest.mark.xfail(
-    strict=True,
-    raises=_ReadableTooLate,
-    reason="#357: bounded non-append-only results are held back until the statement is terminal",
-)
 
 QUERY_CASES = [
     # 1: terminal -> ready. A fast snapshot SELECT, often COMPLETED by the first poll.
@@ -240,7 +234,7 @@ QUERY_CASES = [
         ),
         id="1a-fast-snapshot-select",
     ),
-    # 5a: bounded + non-append-only, finishing in moments: today it waits for terminal.
+    # 5a: bounded + non-append-only, finishing in moments: RUNNING or COMPLETED at return.
     pytest.param(
         QueryCase(
             STREAMING,
@@ -251,8 +245,8 @@ QUERY_CASES = [
         ),
         id="5a-streaming-sourceless-aggregation",
     ),
-    # 5b: the bug. A streaming changelog over a table, bounded by statement property: it must be
-    # readable while RUNNING, not held back until terminal.
+    # 5b: the #357 bug. A streaming changelog over a table, bounded by statement property: it must
+    # be readable while RUNNING. (It was held back until terminal by the removed clause.)
     pytest.param(
         QueryCase(
             STREAMING,
@@ -265,7 +259,6 @@ QUERY_CASES = [
             record_first_rows_phase=True,
         ),
         id="5b-streaming-bounded-count",
-        marks=XFAIL_UNTIL_CLAUSE_REMOVED,
     ),
     pytest.param(
         QueryCase(
@@ -279,7 +272,6 @@ QUERY_CASES = [
             record_first_rows_phase=True,
         ),
         id="5b-streaming-bounded-group-by",
-        marks=XFAIL_UNTIL_CLAUSE_REMOVED,
     ),
     # 6a-6d: the fallthrough, ready at RUNNING.
     pytest.param(
@@ -314,7 +306,7 @@ QUERY_CASES = [
         ),
         id="6c-snapshot-bounded-append-only",
     ),
-    # 6d: 5b's control. The same table and property, but append-only: readable at RUNNING today.
+    # 6d: 5b's control. The same table and property, but append-only: readable at RUNNING.
     pytest.param(
         QueryCase(
             STREAMING,
