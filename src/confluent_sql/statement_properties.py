@@ -97,15 +97,20 @@ class SnapshotMode(PropertyValue):
 class ScanStartupMode(PropertyValue):
     """Values for `Property.SCAN_STARTUP_MODE` -- where Confluent-native table scans begin.
 
-    The statement-level set Confluent Cloud accepts. A table's own default is `earliest-offset`
-    (Apache Flink's is `group-offsets`). `timestamp` requires
-    `StatementProperties.scan_startup_timestamp_millis`, and `specific-offsets` requires
+    A table's own default is `earliest-offset` (Apache Flink's is `group-offsets`). `timestamp`
+    requires `StatementProperties.scan_startup_timestamp_millis`, and `specific-offsets` requires
     `StatementProperties.scan_startup_specific_offsets`.
+
+    `group-offsets` is deliberately not offered, though Confluent Cloud's statement-level parser
+    accepts it. Live (2026-12-18): a streaming SELECT with it is planned without a consumer group
+    ("group.id is not specified") and fails after a few seconds with a generic error and no
+    exception detail, and an INSERT INTO with it stays RUNNING but consumes nothing, even rows
+    produced after it started. Even as documented (a consumer group per statement), a fresh
+    statement's group has nothing committed. A raw str still passes through.
     """
 
     EARLIEST_OFFSET = "earliest-offset"
     LATEST_OFFSET = "latest-offset"
-    GROUP_OFFSETS = "group-offsets"
     TIMESTAMP = "timestamp"
     SPECIFIC_OFFSETS = "specific-offsets"
 

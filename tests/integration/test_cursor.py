@@ -590,30 +590,6 @@ class TestCursor:
             cursor.close()
 
     @pytest.mark.slow
-    def test_scan_startup_group_offsets_is_accepted(
-        self, populated_table_connection: Connection, test_table_name: str
-    ):
-        """`group-offsets` is a statement-level startup mode Confluent Cloud accepts (FSE-2433's
-        parser lists it), so ScanStartupMode offers it. A streaming scan with it, bounded at the
-        latest offset, submits and finishes, reading only fixture rows: where it starts depends
-        on the offsets committed for the table's internal consumer group."""
-        cursor = populated_table_connection.streaming_cursor()
-        try:
-            cursor.execute(
-                f"SELECT c1 FROM {test_table_name}",
-                timeout=120,
-                properties=StatementProperties(
-                    scan_startup_mode=ScanStartupMode.GROUP_OFFSETS,
-                    scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
-                ),
-            )
-            values = [row[0] for row in cursor.fetchall()]  # type: ignore[index]
-            assert set(values) <= set(FIXTURE_C1_VALUES), values
-        finally:
-            cursor.delete_statement()
-            cursor.close()
-
-    @pytest.mark.slow
     def test_hint_scan_startup_specific_offsets_starts_where_it_says(
         self, connection: Connection, single_partition_two_batch_table: str
     ):

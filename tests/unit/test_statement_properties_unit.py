@@ -122,7 +122,6 @@ class TestScanStartupMode:
             (ScanStartupMode.LATEST_OFFSET, "latest-offset"),
             (ScanStartupMode.TIMESTAMP, "timestamp"),
             (ScanStartupMode.SPECIFIC_OFFSETS, "specific-offsets"),
-            (ScanStartupMode.GROUP_OFFSETS, "group-offsets"),
         ],
     )
     def test_member_pins_exact_wire_value(self, member, wire_value):
@@ -133,14 +132,14 @@ class TestScanStartupMode:
     def test_derives_from_property_value(self):
         assert issubclass(ScanStartupMode, PropertyValue)
 
-    def test_matches_confluent_statement_level_mode_set(self):
-        """Exactly the statement-level modes Confluent Cloud's parser accepts (FSE-2433's error
-        text: "Supported values: earliest-offset, latest-offset, group-offsets, timestamp,
-        specific-offsets")."""
+    def test_is_exactly_the_four_offered_modes(self):
+        """`group-offsets` is left out on purpose: Confluent Cloud's statement-level parser
+        accepts it, but live it fails a SELECT and stalls an INSERT (see the ScanStartupMode
+        docstring). Guard against it creeping back in from the parser's list or Apache Flink's
+        default."""
         assert {member.value for member in ScanStartupMode} == {
             "earliest-offset",
             "latest-offset",
-            "group-offsets",
             "timestamp",
             "specific-offsets",
         }
