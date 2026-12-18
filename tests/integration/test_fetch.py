@@ -682,6 +682,7 @@ class TestExecuteCtasDDL:
 
         # The table will be dropped by the fixture teardown.
 
+    @pytest.mark.fetch_readiness
     def test_execute_snapshot_ddl_ctas_submits_finite_statement(
         self,
         populated_table_connection: Connection,
@@ -705,8 +706,9 @@ class TestExecuteCtasDDL:
         # Returned statement should be completed, since was a finite snapshot statement
         # (even though was CTAS -- submitting as snapshot should take precedence).
         assert not statement.is_running
-        # And should have been a bounded statement
+        # And should have been a bounded statement with no result schema (#357 row 4a).
         assert statement.is_bounded
+        assert (statement.sql_kind, statement.schema) == ("CREATE_TABLE_AS", None)
         # And have been deleted after completion.
         assert statement.is_deleted
 
@@ -716,6 +718,7 @@ class TestExecuteCtasDDL:
             results = cursor.fetchone()
             assert results == {"row_count": 5}
 
+    @pytest.mark.fetch_readiness
     def test_execute_snapshot_ddl_ctas_raises_when_it_fails_at_run_time(
         self,
         populated_table_connection: Connection,
@@ -813,6 +816,7 @@ class TestExecuteCtasDDL:
 
 
 @pytest.mark.slow
+@pytest.mark.fetch_readiness
 class TestExecuteMaterializedTableDDL:
     """execute_streaming_ddl() / execute_snapshot_ddl() over MATERIALIZED TABLE statements."""
 
@@ -844,6 +848,7 @@ class TestExecuteMaterializedTableDDL:
             # COMPLETED.
             assert not statement.is_running
             assert statement.is_deleted
+            assert statement.sql_kind == "CREATE_MATERIALIZED_TABLE"
 
             # The table should be immediately queryable.
             with populated_table_connection.closing_cursor(as_dict=True) as cursor:
@@ -884,6 +889,7 @@ class TestExecuteMaterializedTableDDL:
             created = populated_table_connection.execute_streaming_ddl(create_statement_text)
             assert not created.is_running
             assert created.is_deleted  # see the sibling CREATE test for why this implies COMPLETED
+            assert created.sql_kind == "CREATE_MATERIALIZED_TABLE"
 
             create_or_alter_statement_text = f"""
                 CREATE OR ALTER MATERIALIZED TABLE `{auto_dropped_table_name}`
@@ -895,6 +901,7 @@ class TestExecuteMaterializedTableDDL:
 
             assert not create_or_altered.is_running
             assert create_or_altered.is_deleted
+            assert create_or_altered.sql_kind == "CREATE_OR_ALTER_MATERIALIZED_TABLE"
 
             # Prove the redefinition actually took effect.
             assert ">= 5" in show_create_ddl_text(auto_dropped_table_name)
@@ -911,6 +918,7 @@ class TestExecuteMaterializedTableDDL:
 
             assert not bare_altered.is_running
             assert bare_altered.is_deleted
+            assert bare_altered.sql_kind == "ALTER_MATERIALIZED_TABLE"
 
             assert "> 3" in show_create_ddl_text(auto_dropped_table_name)
         finally:
@@ -942,6 +950,7 @@ class TestExecuteMaterializedTableDDL:
             # see the CREATE test above for why.
             assert not drop_statement.is_running
             assert drop_statement.is_deleted
+            assert drop_statement.sql_kind == "DROP_MATERIALIZED_TABLE"
 
             # The table should be gone: selecting from it should now fail with the backend's
             # missing-object diagnostic, not just some unrelated failure.
