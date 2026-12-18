@@ -85,7 +85,7 @@ class TestRtcePhase:
     def test_unrecognized_phase_parses_to_unknown(self) -> None:
         assert RtcePhase("SOMETHING_NEW") is RtcePhase.UNKNOWN
 
-    def test_deprecated_provisioning_is_a_member(self) -> None:
+    def test_provisioning_is_a_member(self) -> None:
         assert RtcePhase("PROVISIONING") is RtcePhase.PROVISIONING
 
 
@@ -153,7 +153,7 @@ class TestEnable:
     def test_posts_expected_body(self) -> None:
         api = _api()
         api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
-        topic = api.enable("orders", description=DESCRIPTION, wait_for_active=False)
+        topic = api.enable("orders", description=DESCRIPTION, wait_for_queryable=False)
         args, kwargs = api._request.call_args
         assert args[0] == RESOURCE_PATH
         assert kwargs["method"] == "POST"
@@ -191,60 +191,81 @@ class TestEnable:
             endpoint="https://flink.us-east-2.aws.confluent.cloud",
         )
         api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
-        api.enable("orders", description=DESCRIPTION, wait_for_active=False)
+        api.enable("orders", description=DESCRIPTION, wait_for_queryable=False)
         assert api._request.call_args.kwargs["json"]["spec"]["region"] == "us-east-2"
 
-    def test_blocks_for_active_by_default(self, mocker) -> None:
-        api = _api()
-        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
-        _no_sleep(mocker)
-        api._get_enablement = Mock(  # type: ignore[method-assign]
-            return_value=RtceTopic.from_response(_topic_body(phase="ACTIVE"))
-        )
-        assert api.enable("orders", description=DESCRIPTION).phase is RtcePhase.ACTIVE
 
-    def test_degraded_is_not_settled(self, mocker) -> None:
+class TestQueryableWait:
+    """`enable` and `update` share one wait: it settles once the topic is queryable, ACTIVE or
+    DEGRADED (#363), and raises on FAILED or on timeout."""
+
+    CALLS = [
+        pytest.param(
+            lambda api, **kw: api.enable("orders", description=DESCRIPTION, **kw), id="enable"
+        ),
+        pytest.param(
+            lambda api, **kw: api.update("orders", description=DESCRIPTION, **kw), id="update"
+        ),
+    ]
+
+    @staticmethod
+    def _api_answering(answer: dict, *polls: dict) -> tuple[RtceApi, Mock]:
+        """An api whose POST / PATCH answers `answer` and whose polls answer `polls` in turn,
+        plus the poll mock."""
         api = _api()
-        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
+        api._request = Mock(return_value=ok_response(answer))
+        get = Mock(side_effect=[RtceTopic.from_response(body) for body in polls])
+        api._get_enablement = get  # type: ignore[method-assign]
+        return api, get
+
+    @pytest.mark.parametrize("call", CALLS)
+    @pytest.mark.parametrize("phase", ["ACTIVE", "DEGRADED"])
+    def test_an_already_queryable_answer_returns_without_polling(self, call, phase: str) -> None:
+        api, get = self._api_answering(_topic_body(phase=phase))
+        assert call(api).phase is RtcePhase(phase)
+        get.assert_not_called()
+
+    @pytest.mark.parametrize("call", CALLS)
+    @pytest.mark.parametrize("phase", ["ACTIVE", "DEGRADED"])
+    def test_waits_out_pending_until_queryable(self, mocker, call, phase: str) -> None:
+        api, get = self._api_answering(
+            _topic_body(phase="PENDING"), _topic_body(phase="PENDING"), _topic_body(phase=phase)
+        )
         _no_sleep(mocker, 2)
-        api._get_enablement = Mock(  # type: ignore[method-assign]
-            side_effect=[
-                RtceTopic.from_response(_topic_body(phase="DEGRADED")),
-                RtceTopic.from_response(_topic_body(phase="ACTIVE")),
-            ]
-        )
-        assert api.enable("orders", description=DESCRIPTION).phase is RtcePhase.ACTIVE
-        assert api._get_enablement.call_count == 2
+        assert call(api).phase is RtcePhase(phase)
+        assert get.call_count == 2
 
-    def test_failed_raises_with_error_and_resolution(self, mocker) -> None:
-        api = _api()
-        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
-        _no_sleep(mocker)
+    @pytest.mark.parametrize("call", CALLS)
+    def test_no_wait_returns_the_answer_as_is(self, call) -> None:
+        api, get = self._api_answering(_topic_body(phase="PENDING"))
+        assert call(api, wait_for_queryable=False).phase is RtcePhase.PENDING
+        get.assert_not_called()
+
+    @pytest.mark.parametrize("call", CALLS)
+    def test_failed_raises_with_error_and_resolution(self, mocker, call) -> None:
         failed = _topic_body(phase="FAILED", error_message="topic gone", resolution="recreate it")
-        api._get_enablement = Mock(return_value=RtceTopic.from_response(failed))  # type: ignore[method-assign]
+        api, _ = self._api_answering(_topic_body(phase="PENDING"), failed)
+        _no_sleep(mocker)
         with pytest.raises(OperationalError, match="topic gone.*recreate it"):
-            api.enable("orders", description=DESCRIPTION)
+            call(api)
 
-    def test_failed_without_detail_has_no_dangling_colon(self) -> None:
-        api = _api()
-        api._request = Mock(return_value=ok_response(_topic_body(phase="FAILED"), status_code=202))
+    @pytest.mark.parametrize("call", CALLS)
+    def test_failed_without_detail_has_no_dangling_colon(self, call) -> None:
+        api, _ = self._api_answering(_topic_body(phase="FAILED"))
         with pytest.raises(OperationalError) as exc_info:
-            api.enable("orders", description=DESCRIPTION)
+            call(api)
         assert str(exc_info.value).endswith("transitioned to FAILED")
 
-    def test_timeout_names_the_last_phase_and_its_detail(self, mocker) -> None:
-        """A topic stuck DEGRADED times out, and the error says so rather than only 'did not
-        reach ACTIVE'."""
-        api = _api()
-        api._request = Mock(return_value=ok_response(_topic_body(), status_code=202))
+    @pytest.mark.parametrize("call", CALLS)
+    def test_timeout_names_both_targets_and_the_last_phase_seen(self, mocker, call) -> None:
+        pending = _topic_body(phase="PENDING", error_message="still loading")
+        api, _ = self._api_answering(_topic_body(phase="PENDING"), pending)
         _no_sleep(mocker)
-        degraded = _topic_body(phase="DEGRADED", error_message="lagging", resolution="wait it out")
-        api._get_enablement = Mock(return_value=RtceTopic.from_response(degraded))  # type: ignore[method-assign]
         expected = (
-            "did not reach ACTIVE within 300 seconds; last seen DEGRADED: lagging wait it out"
+            "did not reach ACTIVE or DEGRADED within 300 seconds; last seen PENDING: still loading"
         )
         with pytest.raises(OperationalError, match=expected):
-            api.enable("orders", description=DESCRIPTION)
+            call(api)
 
 
 MALFORMED_TABLE_NAMES = [
@@ -373,25 +394,6 @@ class TestUpdate:
         api._request = failing_request(404)
         with pytest.raises(RtceTopicNotFoundError):
             api.update("orders", description="new")
-
-    def test_degraded_is_settled_for_an_update(self) -> None:
-        """A description change can't repair a degradation, so the update returns rather than
-        waiting out (and timing out on) an update that was applied."""
-        api = _api()
-        api._request = Mock(return_value=ok_response(_topic_body(phase="DEGRADED")))
-        api._get_enablement = Mock()  # type: ignore[method-assign]
-        assert api.update("orders", description="new").phase is RtcePhase.DEGRADED
-        api._get_enablement.assert_not_called()
-
-    def test_update_waits_out_pending_to_degraded(self, mocker) -> None:
-        api = _api()
-        api._request = Mock(return_value=ok_response(_topic_body(phase="PENDING")))
-        _no_sleep(mocker)
-        api._get_enablement = Mock(  # type: ignore[method-assign]
-            return_value=RtceTopic.from_response(_topic_body(phase="DEGRADED"))
-        )
-        assert api.update("orders", description="new").phase is RtcePhase.DEGRADED
-        api._get_enablement.assert_called_once()
 
     def test_description_is_validated(self) -> None:
         api = _api()

@@ -609,7 +609,7 @@ class TableflowApi(TableEnablementApi[TableflowTopic]):
 
     RESOURCE_PATH = "/tableflow/v1/tableflow-topics"
     LABEL = "Tableflow"
-    READY_PHASE = TableflowPhase.RUNNING
+    SETTLED_PHASES = (TableflowPhase.RUNNING,)
     FAILED_PHASE = TableflowPhase.FAILED
     NOT_FOUND_ERROR = TableflowTopicNotFoundError
     ALREADY_EXISTS_ERROR = TableflowTopicAlreadyExistsError
