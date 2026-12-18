@@ -38,7 +38,7 @@ Every statement progresses through these phases:
 | Phase         | Meaning                           | Can Fetch Results Through This Driver?          |
 | ------------- | --------------------------------- | ------------------------------------------------ |
 | **PENDING**   | Queued on server, not yet started | No                                                |
-| **RUNNING**   | Actively executing                | Depends on statement kind and traits (see below) |
+| **RUNNING**   | Actively executing                | Yes for queries; DDL and snapshot writes wait (see below) |
 | **COMPLETED** | Finished successfully             | Yes (for both query/cursor types)                |
 | **FAILED**    | Error during execution            | No                                                |
 | **STOPPED**   | Explicitly stopped through API.   | No                                                |
@@ -53,14 +53,12 @@ PENDING  → RUNNING → COMPLETED
 
 When you call `cursor.execute()` for a snapshot query / default cursor, the driver submits the
 statement (HTTP POST) and polls until results can be fetched. Whether that's as soon as RUNNING
-or only once COMPLETED depends on the statement's kind and traits, using the exact same logic as
-streaming mode:
+or only once COMPLETED depends on the statement's kind, using the same logic as streaming mode:
 
-- A plain query with a finite, append-only result (e.g. a projection or filter with no `GROUP BY`)
-  is ready as soon as the statement reaches RUNNING — the server computes snapshot results as one
-  batch with nothing left to retract, so the result set is already stable by then.
-- A bounded, non-append-only query (an aggregation that could still retract rows as it settles)
-  waits for COMPLETED, since its result isn't guaranteed final until then.
+- Any query with a result set is ready as soon as the statement reaches RUNNING, bounded or not,
+  append-only or not. The server decides what `/results` serves, and the pages it serves early
+  are correct (#357). In snapshot mode even aggregations come back append-only, as one settled
+  batch.
 - A statement with no result set at all — `INSERT INTO`, or a `CREATE TABLE ... AS SELECT` — is a
   genuinely finite write/population job in snapshot mode and also waits for COMPLETED, since its
   side effect isn't guaranteed to have landed until then.
@@ -239,10 +237,9 @@ print(f"Append-only: {stmt.is_append_only}")  # True if statement results change
 
 ### Snapshot Mode
 
-Snapshot queries are **blocking**—your code pauses until results are ready to fetch. For most
-queries (a finite, append-only result), that's as soon as the statement reaches `RUNNING`, since
-the result set is already stable by then; a bounded, non-append-only aggregation instead waits for
-`COMPLETED`, since its result could still change:
+Snapshot queries are **blocking**—your code pauses until results are ready to fetch. For a query,
+that's as soon as the statement reaches `RUNNING`; only snapshot writes (`INSERT INTO`, CTAS) and
+DDL wait for `COMPLETED`:
 
 ```python
 cursor = connection.cursor()
