@@ -133,11 +133,18 @@ def _execute_unless_rejected(cursor: Cursor, sql: str, properties: dict) -> bool
     callers then pin. FSE-2433 adds server-side validation that rejects them instead. Either
     answer justifies StatementProperties refusing the combination at construction, so either
     passes, and the server fix doesn't turn these tests red. A rejection counts only if its error
-    names the scan option, so an unrelated failure (an exhausted pool, say) can't pass as one."""
+    names a property that was sent and isn't a source-creation failure. Naming the option alone
+    proves nothing: Flink's "Unable to create a source for reading table ..." (and other
+    planning errors) print every table option, the sent one included, so an unrelated failure
+    would pass as a rejection and the behaviour under test would go unchecked. Anything else
+    (an exhausted pool, say) is re-raised too."""
     try:
         cursor.execute(sql, timeout=120, properties=properties)
     except OperationalError as e:
-        if "scan." not in str(e):
+        message = str(e)
+        # The statement option is "sql.tables.scan.x"; the server names it as "scan.x".
+        names_sent_option = any(key.removeprefix("sql.tables.") in message for key in properties)
+        if not names_sent_option or "Unable to create a source" in message:
             raise
         return False
     return True
