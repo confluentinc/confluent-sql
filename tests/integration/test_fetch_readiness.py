@@ -103,13 +103,20 @@ def big_table(
     sources = ", ".join(f"(VALUES {digits}) AS d{p}(x)" for p in range(places))
 
     table = _scratch_name(filtered_username, worker_id, "big")
-    with connection.closing_cursor() as cursor:
-        cursor.execute(f"CREATE TABLE {table} (n BIGINT)", timeout=EXECUTE_TIMEOUT_SECS)
-        cursor.execute(
-            f"INSERT INTO {table} SELECT CAST({terms} AS BIGINT) FROM {sources}",
-            timeout=EXECUTE_TIMEOUT_SECS,
-        )
     try:
+        with connection.closing_cursor() as cursor:
+            cursor.execute(f"CREATE TABLE {table} (n BIGINT)", timeout=EXECUTE_TIMEOUT_SECS)
+            try:
+                cursor.execute(
+                    f"INSERT INTO {table} SELECT CAST({terms} AS BIGINT) FROM {sources}",
+                    timeout=EXECUTE_TIMEOUT_SECS,
+                )
+            except BaseException:
+                # A failed or timed-out INSERT may still be running, and close() deletes only a
+                # settled statement: delete it before the table is dropped.
+                with suppress(Exception):
+                    cursor.delete_statement()
+                raise
         yield table
     finally:
         with connection.closing_cursor() as cursor:
@@ -207,8 +214,17 @@ class QueryCase:
 
 BIG_ROWS_PER_KEY = [(k, BIG_TABLE_ROWS // 4) for k in range(4)]
 BIG_SAMPLED_ROWS = [(n,) for n in range(0, BIG_TABLE_ROWS, 1000)]
+
+
+class _ReadableTooLate(AssertionError):
+    """A query became readable later than its case requires: execute() returned past the expected
+    phase, or its first rows were served after RUNNING. Raised only once the traits, schema and
+    results have all checked out, so it's the one failure 5b's xfail accepts."""
+
+
 XFAIL_UNTIL_CLAUSE_REMOVED = pytest.mark.xfail(
     strict=True,
+    raises=_ReadableTooLate,
     reason="#357: bounded non-append-only results are held back until the statement is terminal",
 )
 
@@ -369,7 +385,8 @@ def test_query_reads_correct_results(
     case: QueryCase,
 ):
     """Rows 1a, 5a, 5b, 6a-6e: the statement lands in its clause, execute() returns at the expected
-    phase (where predictable), and reading it gives exactly the known answer."""
+    phase (where predictable), and reading it gives exactly the known answer. Readable-too-late
+    findings are held until everything else has been checked, then raised as _ReadableTooLate."""
     connection = populated_table_connection
     sql = case.sql.format(table=test_table_name, big=big_table)
     first_rows = (
@@ -384,8 +401,9 @@ def test_query_reads_correct_results(
         traits = (statement.sql_kind, statement.is_bounded, statement.is_append_only)
         assert traits == ("SELECT", case.is_bounded, case.is_append_only)
         assert statement.schema is not None
-        if case.phase_at_return is not None:
-            assert statement.phase is case.phase_at_return
+        too_late = []
+        if case.phase_at_return is not None and statement.phase is not case.phase_at_return:
+            too_late.append(f"execute() returned at {statement.phase}, not {case.phase_at_return}")
 
         if case.is_bounded:
             rows = _read_bounded_to_end(cursor)
@@ -393,8 +411,10 @@ def test_query_reads_correct_results(
             rows = _read_unbounded_until(cursor, case.expected_counter)
         assert Counter(rows) == case.expected_counter
 
-        if first_rows is not None:
-            assert first_rows.get("phase") is Phase.RUNNING, first_rows
+        if first_rows is not None and first_rows.get("phase") is not Phase.RUNNING:
+            too_late.append(f"first rows were served at {first_rows.get('phase')}, not RUNNING")
+        if too_late:
+            raise _ReadableTooLate("; ".join(too_late))
     finally:
         cursor.delete_statement()
         cursor.close()
@@ -403,9 +423,12 @@ def test_query_reads_correct_results(
 def test_run_time_failure_raises(populated_table_connection: Connection, test_table_name: str):
     """Row 1b: a snapshot SELECT that fails at run time raises, in execute() or at the latest on
     the first fetch; it never reads as an empty success. c2 holds 'name1'..'name10', so the CAST
-    passes planning and fails on the first row."""
+    passes planning and fails on the first row. Any OperationalError would satisfy the raising
+    (a readiness timeout or a transport error is one too), so the statement must also really be
+    FAILED on the server."""
+    connection = populated_table_connection
     raised_in = None
-    with populated_table_connection.closing_cursor() as cursor:
+    with connection.closing_cursor() as cursor:
         try:
             cursor.execute(
                 f"SELECT CAST(c2 AS INT) AS n FROM {test_table_name}", timeout=EXECUTE_TIMEOUT_SECS
@@ -417,6 +440,9 @@ def test_run_time_failure_raises(populated_table_connection: Connection, test_ta
                 rows = cursor.fetchall()
                 pytest.fail(f"run-time failure read as success: rows={rows}")
             raised_in = "fetch"
+        assert cursor.statement is not None
+        phase = connection.get_statement(cursor.statement.name).phase
+        assert phase is Phase.FAILED, f"raised in {raised_in}, but the statement is {phase}"
     print(f"run-time failure surfaced in {raised_in}")
 
 
@@ -424,31 +450,33 @@ def test_run_time_failure_raises(populated_table_connection: Connection, test_ta
 def test_statement_without_traits_waits_then_reads(
     populated_table_connection: Connection, test_table_name: str, mocker
 ):
-    """Row 2: the first PENDING status responses carry no traits (#194). Strip them from the real
-    status route's PENDING answers; the statement must still become readable and read correctly."""
+    """Row 2: the first PENDING status responses carry no traits (#194). Whether the readiness wait
+    sees one live depends on timing (its first poll may already see RUNNING), so the real status
+    route's first answer is rewritten into a traits-free PENDING one, and later answers pass
+    through untouched. The wait must poll past it, then read correctly."""
     connection = populated_table_connection
     real_get_statement = connection._get_statement
-    stripped = 0
+    polls = 0
 
-    def get_statement_without_pending_traits(statement_name: str, **kwargs):
-        nonlocal stripped
+    def get_statement_first_without_traits(statement_name: str, **kwargs):
+        nonlocal polls
         response = real_get_statement(statement_name, **kwargs)
-        status = response.get("status") or {}
-        if status.get("phase") == "PENDING" and "traits" in status:
+        polls += 1
+        if polls == 1:
             response = copy.deepcopy(response)
-            del response["status"]["traits"]
-            stripped += 1
+            response["status"]["phase"] = "PENDING"
+            response["status"].pop("traits", None)
         return response
 
     mocker.patch.object(
-        connection, "_get_statement", side_effect=get_statement_without_pending_traits
+        connection, "_get_statement", side_effect=get_statement_first_without_traits
     )
 
     with connection.closing_cursor() as cursor:
         cursor.execute(f"SELECT c1 FROM {test_table_name}", timeout=EXECUTE_TIMEOUT_SECS)
         rows = cursor.fetchall()
 
-    assert stripped > 0, "the readiness wait never saw a PENDING status, so nothing was tested"
+    assert polls >= 2, "the readiness wait returned on a traits-free PENDING status"
     assert sorted(row[0] for row in rows) == list(range(1, 11))  # type: ignore[index]
 
 
