@@ -119,16 +119,35 @@ def _read_until(cursor: Cursor, expected: list[int], why_not: str) -> None:
     )
 
 
-def _execute_expecting_acceptance(cursor: Cursor, sql: str, properties: dict) -> None:
-    """Execute a statement whose raw properties the server might reject, turning a rejection into
-    a failure that says what it means: that half of the StatementProperties cross-check only fails
-    earlier, so the CHANGELOG need not count it as breaking."""
+class _AwaitingFse2433(Exception):
+    """The FSE-2433 canary's expected failure, raised only for the submission error the unfixed
+    server gives. Its xfail marker names just this, so any other error, including an
+    OperationalError after a successful submission, fails the test for real."""
+
+
+def _execute_unless_rejected(cursor: Cursor, sql: str, properties: dict) -> bool:
+    """Execute a statement with a half-pair of raw scan properties, returning whether the server
+    accepted it (False: it rejected them).
+
+    Today Confluent Cloud accepts every half-pair and silently mishandles it, which is what the
+    callers then pin. FSE-2433 adds server-side validation that rejects them instead. Either
+    answer justifies StatementProperties refusing the combination at construction, so either
+    passes, and the server fix doesn't turn these tests red. A rejection counts only if its error
+    names a property that was sent and isn't a source-creation failure. Naming the option alone
+    proves nothing: Flink's "Unable to create a source for reading table ..." (and other
+    planning errors) print every table option, the sent one included, so an unrelated failure
+    would pass as a rejection and the behaviour under test would go unchecked. Anything else
+    (an exhausted pool, say) is re-raised too."""
     try:
         cursor.execute(sql, timeout=120, properties=properties)
     except OperationalError as e:
-        pytest.fail(
-            f"server rejected {properties}, so the construction check only fails earlier: {e}"
-        )
+        message = str(e)
+        # The statement option is "sql.tables.scan.x"; the server names it as "scan.x".
+        names_sent_option = any(key.removeprefix("sql.tables.") in message for key in properties)
+        if not names_sent_option or "Unable to create a source" in message:
+            raise
+        return False
+    return True
 
 
 class TestCursor:
@@ -438,20 +457,25 @@ class TestCursor:
         self, populated_table_connection: Connection, test_table_name: str
     ):
         """`specific-offsets` is valid in a table's own scan.bounded.mode, but the server rejects
-        it as the statement option, which is why ScanBoundedMode leaves it out (#357). It scans a
-        real Confluent-native table (INFORMATION_SCHEMA reads start no Flink job, so they could
-        skip the option). Submission fails, so this never waits on a compute pool."""
-        with (
-            populated_table_connection.closing_streaming_cursor() as cursor,
-            pytest.raises(
+        it as the statement option, which is why ScanBoundedMode leaves it out and
+        StatementProperties refuses it as a raw str (#357). The typed refusal is checked first,
+        then the same option goes as a raw dict to pin the server's rejection. It scans a real
+        Confluent-native table (INFORMATION_SCHEMA reads start no Flink job, so they could skip
+        the option). Submission fails, so this never waits on a compute pool."""
+        with populated_table_connection.closing_streaming_cursor() as cursor:
+            with pytest.raises(InterfaceError, match="isn't accepted as a statement option"):
+                cursor.execute(
+                    f"SELECT c1 FROM {test_table_name}",
+                    properties=StatementProperties(scan_bounded_mode="specific-offsets"),
+                )
+            with pytest.raises(
                 OperationalError,
                 match=r"Invalid value for option 'sql\.tables\.scan\.bounded\.mode'",
-            ),
-        ):
-            cursor.execute(
-                f"SELECT c1 FROM {test_table_name}",
-                properties=StatementProperties(scan_bounded_mode="specific-offsets"),
-            )
+            ):
+                cursor.execute(
+                    f"SELECT c1 FROM {test_table_name}",
+                    properties={"sql.tables.scan.bounded.mode": "specific-offsets"},
+                )
 
     @pytest.mark.slow
     def test_raw_scan_startup_timestamp_mode_without_timestamp_silently_reads_everything(
@@ -463,16 +487,17 @@ class TestCursor:
         counts that as breaking (#357). A raw dict bypasses the check, so the server answers for
         itself. It scans a real table: INFORMATION_SCHEMA reads start no Flink job.
 
-        If this starts failing because the server rejects the combination, the construction check
-        is merely failing earlier, and the CHANGELOG entry can say so."""
+        FSE-2433 makes the server reject the combination instead; that passes too (see
+        _execute_unless_rejected)."""
         connection = populated_table_connection
         cursor = connection.streaming_cursor()
         try:
-            cursor.execute(
+            if not _execute_unless_rejected(
+                cursor,
                 f"SELECT c1 FROM {test_table_name}",
-                timeout=120,
-                properties={"sql.tables.scan.startup.mode": "timestamp"},
-            )
+                {"sql.tables.scan.startup.mode": "timestamp"},
+            ):
+                return
             statement = cursor.statement
             assert statement is not None
             assert statement.phase is Phase.RUNNING
@@ -493,15 +518,17 @@ class TestCursor:
         """The converse of the test above: a startup timestamp with no `timestamp` startup mode.
         Starting an hour from now would read nothing; if every row arrives, the server silently
         ignored the timestamp. That is why StatementProperties requires the mode for it (#357).
-        A raw dict bypasses that check."""
+        A raw dict bypasses that check. FSE-2433 makes the server reject it instead; that passes
+        too."""
         an_hour_from_now = int((datetime.now(UTC) + timedelta(hours=1)).timestamp() * 1000)
         cursor = populated_table_connection.streaming_cursor()
         try:
-            _execute_expecting_acceptance(
+            if not _execute_unless_rejected(
                 cursor,
                 f"SELECT c1 FROM {test_table_name}",
                 {"sql.tables.scan.startup.timestamp-millis": str(an_hour_from_now)},
-            )
+            ):
+                return
             _read_until(cursor, FIXTURE_C1_VALUES, "was the future startup timestamp honoured?")
         finally:
             cursor.delete_statement()
@@ -513,14 +540,17 @@ class TestCursor:
     ):
         """The bounded converse: a bounded timestamp with no `timestamp` bounded mode leaves the
         scan unbounded, so the server silently ignored the timestamp. That is why
-        StatementProperties requires the mode for it (#357). A raw dict bypasses that check."""
+        StatementProperties requires the mode for it (#357). A raw dict bypasses that check.
+        FSE-2433 is scoped to the startup options, but if its validation covers this one too, the
+        server rejecting it passes as well."""
         cursor = populated_table_connection.streaming_cursor()
         try:
-            _execute_expecting_acceptance(
+            if not _execute_unless_rejected(
                 cursor,
                 f"SELECT c1 FROM {test_table_name}",
                 {"sql.tables.scan.bounded.timestamp-millis": "0"},
-            )
+            ):
+                return
             statement = cursor.statement
             assert statement is not None
             assert statement.is_bounded is False, "the bounded timestamp was honoured after all"
@@ -529,34 +559,45 @@ class TestCursor:
             cursor.close()
 
     @pytest.mark.slow
-    def test_set_scan_startup_specific_offsets_is_stored_but_not_applied(
+    @pytest.mark.xfail(
+        strict=False,
+        raises=_AwaitingFse2433,
+        reason=(
+            "FSE-2433: until Confluent Cloud's fix is deployed, statement-level specific-offsets "
+            "never reach the source, and submission fails ('Unable to create a source'). XPASS "
+            "means the fix is live where this ran: remove this xfail marker."
+        ),
+    )
+    def test_scan_startup_specific_offsets_starts_where_it_says(
         self, connection: Connection, single_partition_two_batch_table: str
     ):
-        """As statement options, a complete `specific-offsets` start fails at job submission:
-        Confluent Cloud lists sql.tables.scan.startup.specific-offsets as supported and stores it,
-        but never applies it to the table, so the source has the mode without offsets. That is
-        why StatementProperties rejects the mode (#357). A raw dict bypasses that check.
+        """Canary for FSE-2433. StatementProperties.scan_startup_specific_offsets, sent in the
+        topic-keyed form the fixed server reads (a Confluent-native table's topic has its name).
+        From offset 3 of the one-partition table, a streaming scan reads exactly batch B.
 
-        If this starts failing because the statement works, Confluent has fixed the option, and a
-        typed field for it (with a both-ways mode check) is worth reinstating."""
+        Before the fix, submission fails with "Unable to create a source", which is the expected
+        failure, raised as _AwaitingFse2433. Any other error, at submission or after it, fails for
+        real. After the fix, this XPASSes. If it reads the wrong rows instead, that's a real
+        failure: the driver's wire form or the fix is wrong."""
         table = single_partition_two_batch_table
         cursor = connection.streaming_cursor()
         try:
-            with pytest.raises(OperationalError, match="Unable to create a source"):
+            try:
                 cursor.execute(
                     f"SELECT id FROM {table}",
                     timeout=120,
-                    properties={
-                        "sql.tables.scan.startup.mode": "specific-offsets",
-                        "sql.tables.scan.startup.specific-offsets": "partition:0,offset:3",
-                        "sql.tables.scan.bounded.mode": "latest-offset",
-                    },
+                    properties=StatementProperties(
+                        scan_startup_mode=ScanStartupMode.SPECIFIC_OFFSETS,
+                        scan_startup_specific_offsets={table: {0: 3}},
+                        scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
+                    ),
                 )
-            # The driver sent it and the server kept it: not lost on our side.
-            statement = cursor.statement
-            assert statement is not None
-            stored = connection._statements.get(statement.name).properties
-            assert stored["sql.tables.scan.startup.specific-offsets"] == "partition:0,offset:3"
+            except OperationalError as e:
+                if "Unable to create a source" not in str(e):
+                    raise
+                raise _AwaitingFse2433(str(e)) from e
+            ids = sorted(row[0] for row in cursor.fetchall())  # type: ignore[index]
+            assert ids == BATCH_B_IDS
         finally:
             cursor.delete_statement()
             cursor.close()
@@ -565,9 +606,10 @@ class TestCursor:
     def test_hint_scan_startup_specific_offsets_starts_where_it_says(
         self, connection: Connection, single_partition_two_batch_table: str
     ):
-        """The working alternative the StatementProperties rejection points at: the same start in a
-        table hint. From offset 3 of the one-partition table, a streaming scan reads exactly batch
-        B. (Snapshot queries ignore scan positions, so this must stream.)"""
+        """The same start as the FSE-2433 canary above, in a table hint, which works with or
+        without the fix (its per-table value names no topic). From offset 3 of the one-partition
+        table, a streaming scan reads exactly batch B. (Snapshot queries ignore scan positions, so
+        this must stream.)"""
         hint = (
             "/*+ OPTIONS('scan.startup.mode'='specific-offsets', "
             "'scan.startup.specific-offsets'='partition:0,offset:3', "
@@ -588,16 +630,19 @@ class TestCursor:
     ):
         """Offsets with no `specific-offsets` startup mode. Honoured, a start at offset 3 of the
         one-partition table would read only batch B; if both batches arrive, the server silently
-        ignored the offsets (#357): the key alone does nothing, so it needs no typed field. (An
+        ignored the offsets (#357), which is why StatementProperties requires the mode for them. (An
         in-range offset on purpose: an out-of-range one could be reset to earliest and read
-        everything even if honoured.)"""
+        everything even if honoured. Topic-keyed, as the statement option is read.) FSE-2433
+        makes the server reject it instead; that passes too."""
+        table = single_partition_two_batch_table
         cursor = connection.streaming_cursor()
         try:
-            _execute_expecting_acceptance(
+            if not _execute_unless_rejected(
                 cursor,
-                f"SELECT id FROM {single_partition_two_batch_table}",
-                {"sql.tables.scan.startup.specific-offsets": "partition:0,offset:3"},
-            )
+                f"SELECT id FROM {table}",
+                {"sql.tables.scan.startup.specific-offsets": f"topic:{table},partition:0,offset:3"},
+            ):
+                return
             _read_until(cursor, sorted(BATCH_A_IDS + BATCH_B_IDS), "were the offsets honoured?")
         finally:
             cursor.delete_statement()
