@@ -444,20 +444,25 @@ class TestCursor:
         self, populated_table_connection: Connection, test_table_name: str
     ):
         """`specific-offsets` is valid in a table's own scan.bounded.mode, but the server rejects
-        it as the statement option, which is why ScanBoundedMode leaves it out (#357). It scans a
-        real Confluent-native table (INFORMATION_SCHEMA reads start no Flink job, so they could
-        skip the option). Submission fails, so this never waits on a compute pool."""
-        with (
-            populated_table_connection.closing_streaming_cursor() as cursor,
-            pytest.raises(
+        it as the statement option, which is why ScanBoundedMode leaves it out and
+        StatementProperties refuses it as a raw str (#357). The typed refusal is checked first,
+        then the same option goes as a raw dict to pin the server's rejection. It scans a real
+        Confluent-native table (INFORMATION_SCHEMA reads start no Flink job, so they could skip
+        the option). Submission fails, so this never waits on a compute pool."""
+        with populated_table_connection.closing_streaming_cursor() as cursor:
+            with pytest.raises(InterfaceError, match="isn't accepted as a statement option"):
+                cursor.execute(
+                    f"SELECT c1 FROM {test_table_name}",
+                    properties=StatementProperties(scan_bounded_mode="specific-offsets"),
+                )
+            with pytest.raises(
                 OperationalError,
                 match=r"Invalid value for option 'sql\.tables\.scan\.bounded\.mode'",
-            ),
-        ):
-            cursor.execute(
-                f"SELECT c1 FROM {test_table_name}",
-                properties=StatementProperties(scan_bounded_mode="specific-offsets"),
-            )
+            ):
+                cursor.execute(
+                    f"SELECT c1 FROM {test_table_name}",
+                    properties={"sql.tables.scan.bounded.mode": "specific-offsets"},
+                )
 
     @pytest.mark.slow
     def test_raw_scan_startup_timestamp_mode_without_timestamp_silently_reads_everything(
@@ -541,45 +546,69 @@ class TestCursor:
             cursor.close()
 
     @pytest.mark.slow
-    def test_set_scan_startup_specific_offsets_is_stored_but_not_applied(
+    @pytest.mark.xfail(
+        strict=False,
+        raises=OperationalError,
+        reason=(
+            "FSE-2433: until Confluent Cloud's fix is deployed, statement-level specific-offsets "
+            "never reach the source, and submission fails ('Unable to create a source'). XPASS "
+            "means the fix is live where this ran: remove this xfail marker."
+        ),
+    )
+    def test_scan_startup_specific_offsets_starts_where_it_says(
         self, connection: Connection, single_partition_two_batch_table: str
     ):
-        """As statement options, a complete `specific-offsets` start fails at job submission:
-        Confluent Cloud lists sql.tables.scan.startup.specific-offsets as supported and stores it,
-        but never copies it to the table (FSE-2433), so the source has the mode without offsets.
-        That is why StatementProperties refuses the mode (#357). A raw dict bypasses that check.
+        """Canary for FSE-2433. StatementProperties.scan_startup_specific_offsets, sent in the
+        topic-keyed form the fixed server reads (a Confluent-native table's topic has its name).
+        From offset 3 of the one-partition table, a streaming scan reads exactly batch B.
 
-        Unlike a table hint's per-table value, the statement option is keyed by topic (a
-        Confluent-native table's topic is named after it), so this sends the format the fixed
-        server will read. This test is the detector for that fix: once the statement reads batch
-        B, it fails, saying to lift the refusal."""
+        Before the fix, submission fails with "Unable to create a source", which is the expected
+        failure (any other OperationalError fails for real). After it, this XPASSes. If it reads
+        the wrong rows instead, that's a real failure: the driver's wire form or the fix is
+        wrong."""
         table = single_partition_two_batch_table
-        offsets = f"topic:{table},partition:0,offset:3"
         cursor = connection.streaming_cursor()
         try:
             try:
                 cursor.execute(
                     f"SELECT id FROM {table}",
                     timeout=120,
-                    properties={
-                        "sql.tables.scan.startup.mode": "specific-offsets",
-                        "sql.tables.scan.startup.specific-offsets": offsets,
-                        "sql.tables.scan.bounded.mode": "latest-offset",
-                    },
+                    properties=StatementProperties(
+                        scan_startup_mode=ScanStartupMode.SPECIFIC_OFFSETS,
+                        scan_startup_specific_offsets={table: {0: 3}},
+                        scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
+                    ),
                 )
             except OperationalError as e:
-                assert "Unable to create a source" in str(e), e
-            else:
-                ids = sorted(row[0] for row in cursor.fetchall())  # type: ignore[index]
-                pytest.fail(
-                    f"FSE-2433 looks fixed (read {ids}; batch B is {BATCH_B_IDS}): lift the "
-                    "ScanStartupMode.SPECIFIC_OFFSETS refusal and model the topic-keyed offsets"
-                )
-            # The driver sent it and the server kept it: not lost on our side.
-            statement = cursor.statement
-            assert statement is not None
-            stored = connection._statements.get(statement.name).properties
-            assert stored["sql.tables.scan.startup.specific-offsets"] == offsets
+                if "Unable to create a source" not in str(e):
+                    pytest.fail(f"failed, but not the way FSE-2433 predicts: {e}")
+                raise
+            ids = sorted(row[0] for row in cursor.fetchall())  # type: ignore[index]
+            assert ids == BATCH_B_IDS
+        finally:
+            cursor.delete_statement()
+            cursor.close()
+
+    @pytest.mark.slow
+    def test_scan_startup_group_offsets_is_accepted(
+        self, populated_table_connection: Connection, test_table_name: str
+    ):
+        """`group-offsets` is a statement-level startup mode Confluent Cloud accepts (FSE-2433's
+        parser lists it), so ScanStartupMode offers it. A streaming scan with it, bounded at the
+        latest offset, submits and finishes, reading only fixture rows: where it starts depends
+        on the offsets committed for the table's internal consumer group."""
+        cursor = populated_table_connection.streaming_cursor()
+        try:
+            cursor.execute(
+                f"SELECT c1 FROM {test_table_name}",
+                timeout=120,
+                properties=StatementProperties(
+                    scan_startup_mode=ScanStartupMode.GROUP_OFFSETS,
+                    scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
+                ),
+            )
+            values = [row[0] for row in cursor.fetchall()]  # type: ignore[index]
+            assert set(values) <= set(FIXTURE_C1_VALUES), values
         finally:
             cursor.delete_statement()
             cursor.close()
@@ -588,9 +617,10 @@ class TestCursor:
     def test_hint_scan_startup_specific_offsets_starts_where_it_says(
         self, connection: Connection, single_partition_two_batch_table: str
     ):
-        """The working alternative the StatementProperties rejection points at: the same start in a
-        table hint. From offset 3 of the one-partition table, a streaming scan reads exactly batch
-        B. (Snapshot queries ignore scan positions, so this must stream.)"""
+        """The same start as the FSE-2433 canary above, in a table hint, which works with or
+        without the fix (its per-table value names no topic). From offset 3 of the one-partition
+        table, a streaming scan reads exactly batch B. (Snapshot queries ignore scan positions, so
+        this must stream.)"""
         hint = (
             "/*+ OPTIONS('scan.startup.mode'='specific-offsets', "
             "'scan.startup.specific-offsets'='partition:0,offset:3', "
@@ -611,7 +641,7 @@ class TestCursor:
     ):
         """Offsets with no `specific-offsets` startup mode. Honoured, a start at offset 3 of the
         one-partition table would read only batch B; if both batches arrive, the server silently
-        ignored the offsets (#357): the key alone does nothing, so it needs no typed field. (An
+        ignored the offsets (#357), which is why StatementProperties requires the mode for them. (An
         in-range offset on purpose: an out-of-range one could be reset to earliest and read
         everything even if honoured. Topic-keyed, as the statement option is read.) FSE-2433
         makes the server reject it instead; that passes too."""
