@@ -157,8 +157,9 @@ TopicOffsets = Mapping[str, Mapping[int, int]]
 """Start offsets for `sql.tables.scan.startup.specific-offsets`: Kafka topic -> partition ->
 offset. A Confluent-native table's topic has the table's name."""
 
-_KAFKA_TOPIC_NAME = re.compile(r"[a-zA-Z0-9._-]{1,249}")
-"""Kafka's legal topic names. Also keeps the `,` `;` `:` separators of the wire form out."""
+_KAFKA_TOPIC_NAME = re.compile(r"(?!\.{1,2}$)[a-zA-Z0-9._-]{1,249}")
+"""Kafka's legal topic names: 1-249 of the allowed characters, except the reserved "." and "..".
+Also keeps the `,` `;` `:` separators of the wire form out."""
 
 
 def _to_specific_offsets(offsets: TopicOffsets | str) -> str:
@@ -433,7 +434,7 @@ class StatementProperties:
             if not isinstance(topic, str) or not _KAFKA_TOPIC_NAME.fullmatch(topic):
                 raise InterfaceError(
                     f"{name} topic {topic!r} is not a legal Kafka topic name (1-249 of "
-                    "a-z, A-Z, 0-9, '.', '_', '-')"
+                    "a-z, A-Z, 0-9, '.', '_', '-', and not '.' or '..')"
                 )
             if not isinstance(partitions, Mapping):
                 raise InterfaceError(

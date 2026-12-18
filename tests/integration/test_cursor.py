@@ -119,6 +119,12 @@ def _read_until(cursor: Cursor, expected: list[int], why_not: str) -> None:
     )
 
 
+class _AwaitingFse2433(Exception):
+    """The FSE-2433 canary's expected failure, raised only for the submission error the unfixed
+    server gives. Its xfail marker names just this, so any other error, including an
+    OperationalError after a successful submission, fails the test for real."""
+
+
 def _execute_unless_rejected(cursor: Cursor, sql: str, properties: dict) -> bool:
     """Execute a statement with a half-pair of raw scan properties, returning whether the server
     accepted it (False: it rejected them).
@@ -548,7 +554,7 @@ class TestCursor:
     @pytest.mark.slow
     @pytest.mark.xfail(
         strict=False,
-        raises=OperationalError,
+        raises=_AwaitingFse2433,
         reason=(
             "FSE-2433: until Confluent Cloud's fix is deployed, statement-level specific-offsets "
             "never reach the source, and submission fails ('Unable to create a source'). XPASS "
@@ -563,9 +569,9 @@ class TestCursor:
         From offset 3 of the one-partition table, a streaming scan reads exactly batch B.
 
         Before the fix, submission fails with "Unable to create a source", which is the expected
-        failure (any other OperationalError fails for real). After it, this XPASSes. If it reads
-        the wrong rows instead, that's a real failure: the driver's wire form or the fix is
-        wrong."""
+        failure, raised as _AwaitingFse2433. Any other error, at submission or after it, fails for
+        real. After the fix, this XPASSes. If it reads the wrong rows instead, that's a real
+        failure: the driver's wire form or the fix is wrong."""
         table = single_partition_two_batch_table
         cursor = connection.streaming_cursor()
         try:
@@ -581,8 +587,8 @@ class TestCursor:
                 )
             except OperationalError as e:
                 if "Unable to create a source" not in str(e):
-                    pytest.fail(f"failed, but not the way FSE-2433 predicts: {e}")
-                raise
+                    raise
+                raise _AwaitingFse2433(str(e)) from e
             ids = sorted(row[0] for row in cursor.fetchall())  # type: ignore[index]
             assert ids == BATCH_B_IDS
         finally:

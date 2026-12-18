@@ -636,6 +636,8 @@ class TestScanStartupSpecificOffsets:
             ({"a:b": {0: 1}}, "is not a legal Kafka topic name"),
             ({"a b": {0: 1}}, "is not a legal Kafka topic name"),
             ({"x" * 250: {0: 1}}, "is not a legal Kafka topic name"),
+            ({".": {0: 1}}, "is not a legal Kafka topic name"),
+            ({"..": {0: 1}}, "is not a legal Kafka topic name"),
             (["orders"], "must be a mapping of topic to partition offsets, a raw str, or None"),
         ],
     )
@@ -646,13 +648,15 @@ class TestScanStartupSpecificOffsets:
                 scan_startup_specific_offsets=offsets,
             )
 
-    def test_legal_topic_characters_accepted(self):
+    @pytest.mark.parametrize("topic", ["My_topic.v2-x", "..."])
+    def test_legal_topic_names_accepted(self, topic):
+        """Kafka reserves only "." and ".." among all-dot names, so "..." is legal."""
         sp = StatementProperties(
             scan_startup_mode=ScanStartupMode.SPECIFIC_OFFSETS,
-            scan_startup_specific_offsets={"My_topic.v2-x": {0: 0}},
+            scan_startup_specific_offsets={topic: {0: 0}},
         )
         assert sp.to_properties_dict()["sql.tables.scan.startup.specific-offsets"] == (
-            "topic:My_topic.v2-x,partition:0,offset:0"
+            f"topic:{topic},partition:0,offset:0"
         )
 
     def test_is_copied_and_read_only(self):
