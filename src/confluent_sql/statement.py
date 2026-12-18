@@ -295,19 +295,21 @@ class Statement:
         This method encapsulates all the complex readiness logic that depends on both
         the statement's characteristics and the execution mode in which it was submitted.
 
-        Readiness is primarily kind/trait-based (is_pure_ddl, schema, is_bounded,
-        is_append_only) and applies identically to snapshot and streaming statements, since
-        the server itself settles bounded/append-only results the same way regardless of mode
-        (see #205). The one exception is any statement with no result schema at all -- CTAS,
-        INSERT INTO, and any other kind that produces no rows: is_bounded can't be trusted to
-        tell a finite job from a perpetual one here (FSE-1021 -- streaming CTAS is reported
-        bounded even though it's a perpetual background job; a plain INSERT is bounded and
-        finite but reports the same append-only/bounded traits a ready-at-RUNNING SELECT
-        would), so execution_mode remains the tiebreaker for schema-less statements
-        specifically -- a snapshot CTAS/INSERT is a genuinely bounded, one-shot job that must
-        reach terminal before its write/population is guaranteed to have landed, while its
-        streaming counterpart runs forever and must be reported ready once RUNNING or callers
-        would hang.
+        Readiness is kind/trait-based (is_pure_ddl, schema) and applies identically to snapshot
+        and streaming statements. A query with a result schema is ready at RUNNING, whether or
+        not it is bounded or append-only: the server decides what /results serves (#357). A
+        bounded changelog used to be held back until terminal, on a guess from #205 that live
+        probes didn't bear out; follow one to its final state with changelog_compressor().
+
+        The one exception is any statement with no result schema at all -- CTAS, INSERT INTO,
+        and any other kind that produces no rows: is_bounded can't be trusted to tell a finite
+        job from a perpetual one here (FSE-1021 -- streaming CTAS is reported bounded even
+        though it's a perpetual background job; a plain INSERT is bounded and finite but reports
+        the same append-only/bounded traits a ready-at-RUNNING SELECT would), so execution_mode
+        remains the tiebreaker for schema-less statements specifically -- a snapshot CTAS/INSERT
+        is a genuinely bounded, one-shot job that must reach terminal before its
+        write/population is guaranteed to have landed, while its streaming counterpart runs
+        forever and must be reported ready once RUNNING or callers would hang.
 
         Args:
             execution_mode: The execution mode (snapshot or streaming) the statement was
@@ -321,9 +323,8 @@ class Statement:
             return True
 
         # Traits aren't sent on the initial PENDING response (see #194) -- without them, the
-        # trait-dependent checks below (is_pure_ddl, schema, is_bounded, is_append_only) can't
-        # run yet, and a non-terminal statement with no traits can't be ready to fetch results
-        # anyway.
+        # trait-dependent checks below (is_pure_ddl, schema) can't run yet, and a non-terminal
+        # statement with no traits can't be ready to fetch results anyway.
         if self.traits is None:
             return False
 
@@ -338,15 +339,9 @@ class Statement:
             # perpetual one for these, so execution_mode is the tiebreaker instead.
             return not execution_mode.is_snapshot and self.phase == Phase.RUNNING
 
-        if self.is_bounded and not self.is_append_only:
-            # Bounded non-append-only queries (e.g., aggregations without streaming input)
-            # must complete fully before results are available for fetching.
-            # Since we already checked is_terminal above, return False.
-            return False
-
-        # Unbounded queries and append-only bounded queries are ready when RUNNING
-        # (terminal states already handled above). This applies to both snapshot and
-        # streaming mode -- the server settles these the same way in either mode.
+        # Any query with a result schema is ready at RUNNING, bounded or not, append-only or
+        # not: the server decides what /results serves, and its early pages are correct (#357).
+        # A changelog is followed to its final state with changelog_compressor().
         return self.phase == Phase.RUNNING
 
     @property
