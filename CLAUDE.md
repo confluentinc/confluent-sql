@@ -146,6 +146,22 @@ before delegating), so the real route and parsing still run and the test can't p
 This pytest marker isn't so much for actually selecting and running this subset, but rather
 to assist in finding similar technique tests (when being asked to write more)
 
+## The `fetch_readiness` test marker
+
+`tests/integration/test_fetch_readiness.py` is the fetch-readiness matrix (#357): one statement per
+clause of `Statement.can_fetch_results()`, each read through to its exact known answer or a visible
+side effect, and each asserting the traits that put it in its clause. It is the before/after check
+for any change to when `Cursor.execute()` returns or how the result readers wait. The rows covered
+in other modules (`test_fetch.py`, `test_cursor.py`) carry `@pytest.mark.fetch_readiness` too, as
+the matrix module's docstring lists. Run it as:
+
+```
+uv run pytest -m fetch_readiness -n 6 --dist=load
+```
+
+`--dist=load` matters: under the default `loadscope`, the matrix module's tests all run on one
+worker (about 6 minutes instead of under 3).
+
 ## Auth-matrix integration tests
 
 A feature that more than one credential flavor can reach (a global key, a dedicated key such as
