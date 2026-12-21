@@ -566,9 +566,11 @@ class Cursor(Generic[RowT_co]):
         `execute()` returns a query while it is still PENDING or RUNNING (#357), so if the
         cursor's copy of the statement hasn't settled, the server is asked first, but only for a
         statement the driver named (see `execute()`'s `statement_name`). That status
-        check gets `Timeouts.httpx_request_timeout_secs`: each phase of each HTTP attempt is
-        capped at the time left, and no retry starts once it is spent. An OAuth token refresh it
-        sets off runs on its own HTTP timeouts. A failed check is logged, not raised. Neither the
+        check gets `Timeouts.httpx_request_timeout_secs` as a budget, not a hard cap: each phase
+        of each HTTP attempt is capped at the time left, and a retry is begun only if the time
+        left outlasts its backoff sleep (checked before sleeping, so a late wake-up can still
+        begin one with very little time left). An OAuth token refresh the check sets off runs
+        on its own HTTP timeouts. A failed check is logged, not raised. Neither the
         check nor the deletion ever waits on an OAuth browser login: an expired session fails
         them instead.
 
