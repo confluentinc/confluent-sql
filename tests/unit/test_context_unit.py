@@ -69,3 +69,17 @@ class TestContext:
         parent.with_timeout(1.0)
 
         assert parent.remaining_secs() == 10.0
+
+    def test_interactive_reauth_is_allowed_by_default(self):
+        assert BACKGROUND.interactive_reauth is True
+
+    def test_without_interactive_reauth_keeps_the_deadline(self, clock):
+        ctx = BACKGROUND.with_timeout(5.0).without_interactive_reauth()
+
+        assert ctx.interactive_reauth is False
+        assert ctx.remaining_secs() == 5.0
+
+    def test_a_child_keeps_its_parents_refusal_of_interactive_reauth(self, clock):
+        child = BACKGROUND.without_interactive_reauth().with_timeout(1.0)
+
+        assert child.interactive_reauth is False
