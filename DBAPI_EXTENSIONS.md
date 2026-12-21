@@ -1222,7 +1222,9 @@ While results aren't readable yet (`/results` answers 409 "not ready" just after
 page with no data for a statement that is failing), the readers check the statement's status and
 ask again: a non-blocking fetch returns nothing, and a blocking one keeps trying within its window.
 A statement found FAILED raises `OperationalError`, whose message ends with the cause from its
-`/exceptions` list when there is one (`Cause: Failed to parse number: ...`).
+`/exceptions` list when there is one (`Cause: Failed to parse number: ...`). A statement that has
+COMPLETED but whose results still aren't readable 10 seconds on raises `OperationalError`
+("completed, but its results could not be read") instead of being asked about forever.
 
 **`StatementStoppedError` Attributes:**
 

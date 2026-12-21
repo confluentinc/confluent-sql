@@ -843,6 +843,79 @@ class TestNotReadyResults(_PageReplayingReaders):
         assert list(reader) == [(1, "n1", 100)]
         assert self.slept == [pytest.approx(10.0), pytest.approx(10.0)]
 
+    # A COMPLETED statement whose results stay unreadable: the status check may follow the
+    # statement finishing between two requests, so this is a wall-clock grace, not one answer.
+
+    def _paced_by(self, mock_connection, fake_clock, secs, *answers):
+        """Make each results request take `secs` of fake time, then give the next answer."""
+        replay = iter(answers)
+
+        def fetch(*_args, ctx):  # noqa: ARG001
+            fake_clock[0] += secs
+            answer = next(replay)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        mock_connection._get_statement_results.side_effect = fetch
+
+    def test_a_completed_statement_s_results_lagging_briefly_are_read(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        status("COMPLETED")
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.STREAMING_QUERY,
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+
+        assert reader.fetchone() is None
+        assert reader.fetchone() == (1, "n1", 100)
+
+    @pytest.mark.parametrize("blocking", [True, False], ids=["blocking", "nonblocking"])
+    def test_a_completed_statement_s_results_never_readable_raise_past_the_grace(
+        self, mock_connection, mock_statement_with_schema, status, fake_clock, blocking
+    ):
+        """Not an endless polling loop, nor (blocking) a generic not-ready error at the end of
+        the read window: the statement completed, and its results can't be read."""
+        status("COMPLETED")
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.SNAPSHOT if blocking else ExecutionMode.STREAMING_QUERY,
+        )
+        self._paced_by(mock_connection, fake_clock, 4.0, *[self._not_ready()] * 10)
+
+        with pytest.raises(OperationalError, match="completed, but its results could not be read"):
+            if blocking:
+                next(reader)
+            else:
+                while reader.may_have_results:
+                    reader.fetchone()
+
+        # COMPLETED first seen after the 1st answer; the 4th comes 12s later, past the 10s grace.
+        assert mock_connection._get_statement_results.call_count == 4
+
+    def test_a_served_page_restarts_the_completed_grace(
+        self, mock_connection, mock_statement_with_schema, status, fake_clock
+    ):
+        status("COMPLETED")
+        reader = self._reader(mock_connection, mock_statement_with_schema, ExecutionMode.SNAPSHOT)
+        self._paced_by(
+            mock_connection,
+            fake_clock,
+            6.0,
+            self._not_ready(),  # COMPLETED seen at 6s
+            ([], self.PAGE_TOKEN),  # served at 12s: progress
+            self._not_ready(),  # 18s: a fresh grace starts here, not at 6s
+            self._not_ready(),  # 24s: 6s into it
+            (self._rows(1), None),
+        )
+
+        assert list(reader) == [(1, "n1", 100)]
+
     def test_not_ready_answers_are_counted_apart_from_pages(
         self, mock_connection, mock_statement_with_schema, status
     ):

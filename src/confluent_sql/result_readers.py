@@ -42,7 +42,7 @@ from .exceptions import (
     StatementNotFoundError,
 )
 from .execution_mode import ExecutionMode
-from .statement import Op, Schema, Statement, raise_if_broken
+from .statement import Op, Phase, Schema, Statement, raise_if_broken
 from .types import StrAnyDict, SupportedPythonTypes
 
 if TYPE_CHECKING:
@@ -216,6 +216,12 @@ class DictRowFormatter(RowFormatter):
         return dict(zip(self._column_names, row, strict=True))
 
 
+COMPLETED_RESULTS_GRACE_SECS = 10.0
+"""How long `/results` may go on answering "not ready" for a statement whose status says
+COMPLETED before the reader gives up on it. A status check can follow the statement finishing
+between two requests, so one such answer isn't conclusive; this many seconds of them are."""
+
+
 def _expired(ctx: Context) -> bool:
     """Whether `ctx` has a deadline and it has passed."""
     remaining = ctx.remaining_secs()
@@ -298,6 +304,7 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
         self._next_page = None
         self._fetch_next_page_called = False
         self._most_recent_results_fetch_time = None
+        self._completed_unreadable_since: float | None = None
 
         self._results: deque[ReaderOutput] = deque()
         self._metrics = FetchMetrics()
@@ -675,16 +682,20 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
             self._most_recent_results_fetch_time = time.monotonic()
             self._metrics.record_not_ready()
             try:
-                self._raise_if_statement_broken(ctx)
+                current = self._raise_if_statement_broken(ctx)
             except RequestTimeoutError:
                 # A blocking read whose window ran out during the check reports what it knows:
                 # not ready within the window. Otherwise the timeout is the caller's to handle.
                 remaining = ctx.remaining_secs()
                 if remaining is None or remaining > 0:
                     raise
+            else:
+                if current.phase is Phase.COMPLETED:
+                    self._raise_if_completed_results_unreadable()
             return False
 
         # Do the accounting that we did just fetch results
+        self._completed_unreadable_since = None
         self._fetch_next_page_called = True
         self._most_recent_results_fetch_time = time.monotonic()
         self._metrics.record_fetch_completion(len(results))
@@ -712,8 +723,25 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
             retain(res.op, formatted_row)
         return True
 
-    def _raise_if_statement_broken(self, ctx: Context) -> None:
-        """Fetch the statement's current status and raise if it failed, stopped or was deleted.
+    def _raise_if_completed_results_unreadable(self) -> None:
+        """After a "not ready" answer for a statement whose status says COMPLETED: raise once
+        such answers have gone on for `COMPLETED_RESULTS_GRACE_SECS` since the first, with no page
+        served in between. A finished statement's results don't become readable later, so
+        without this a non-blocking polling loop would never end."""
+        now = time.monotonic()
+        if self._completed_unreadable_since is None:
+            self._completed_unreadable_since = now
+            return
+        waited = now - self._completed_unreadable_since
+        if waited >= COMPLETED_RESULTS_GRACE_SECS:
+            raise OperationalError(
+                f"Statement '{self._statement.name}' completed, but its results could not be"
+                f" read: still not ready {waited:.1f}s after its status said COMPLETED"
+            )
+
+    def _raise_if_statement_broken(self, ctx: Context) -> Statement:
+        """Fetch the statement's current status and raise if it failed, stopped or was deleted;
+        return the status if not.
 
         The reader's own `_statement` is the copy it was created with. A "not ready" answer is
         the moment to look again: a statement failing at run time answers so even before its
@@ -726,6 +754,7 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
         except StatementNotFoundError as e:
             raise StatementDeletedError(f"Statement '{name}' has been deleted", name) from e
         raise_if_broken(current, cause=lambda: statements.latest_exception_message(name, ctx=ctx))
+        return current
 
 
 class AppendOnlyResultReader(ResultReader[ResultTupleOrDict]):
