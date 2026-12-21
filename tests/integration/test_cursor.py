@@ -580,10 +580,11 @@ class TestCursor:
         topic-keyed form the fixed server reads (a Confluent-native table's topic has its name).
         From offset 3 of the one-partition table, a streaming scan reads exactly batch B.
 
-        Before the fix, submission fails with "Unable to create a source", which is the expected
-        failure, raised as _AwaitingFse2433. Any other error, at submission or after it, fails for
-        real. After the fix, this XPASSes. If it reads the wrong rows instead, that's a real
-        failure: the driver's wire form or the fix is wrong."""
+        Before the fix, the statement fails with "Unable to create a source", which is the
+        expected failure, raised as _AwaitingFse2433. execute() returns the statement still
+        PENDING (#357), so that failure comes from execute() or from the first fetch. Any other
+        error fails for real. After the fix, this XPASSes. If it reads the wrong rows instead,
+        that's a real failure: the driver's wire form or the fix is wrong."""
         table = single_partition_two_batch_table
         cursor = connection.streaming_cursor()
         try:
@@ -597,11 +598,11 @@ class TestCursor:
                         scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET,
                     ),
                 )
+                ids = sorted(row[0] for row in cursor.fetchall())  # type: ignore[index]
             except OperationalError as e:
                 if "Unable to create a source" not in str(e):
                     raise
                 raise _AwaitingFse2433(str(e)) from e
-            ids = sorted(row[0] for row in cursor.fetchall())  # type: ignore[index]
             assert ids == BATCH_B_IDS
         finally:
             cursor.delete_statement()
