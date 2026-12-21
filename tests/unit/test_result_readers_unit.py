@@ -6,7 +6,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from confluent_sql.context import BACKGROUND, Context
 from confluent_sql.exceptions import (
+    ComputePoolExhaustedError,
     InterfaceError,
     OperationalError,
     RequestTimeoutError,
@@ -23,7 +25,7 @@ from confluent_sql.result_readers import (
     RowFormatter,
     TupleRowFormatter,
 )
-from confluent_sql.statement import Op, Schema, Statement
+from confluent_sql.statement import Op, Phase, Schema, Statement
 
 
 @pytest.fixture
@@ -374,9 +376,12 @@ class _PageReplayingReaders:
     def _rows(*ids: int) -> list[ChangeloggedRow]:
         return [ChangeloggedRow(Op.INSERT, (i, f"n{i}", i * 100)) for i in ids]
 
-    def _reader(self, mock_connection, mock_statement_with_schema, mode, *pages):
+    def _reader(
+        self, mock_connection, mock_statement_with_schema, mode, *pages, pending_ctx=BACKGROUND
+    ):
         """A reader whose result-page fetches replay `pages`: each an exception to raise or a
-        (rows, next_page) result to return."""
+        (rows, next_page) result to return. `pending_ctx` is execute()'s deadline for a
+        statement still PENDING."""
         mock_statement_with_schema.can_fetch_results.return_value = True
         mock_statement_with_schema.type_converter.to_python_row.side_effect = lambda row: row
         mock_connection.statement_results_page_fetch_pause_secs = 0.0
@@ -387,6 +392,7 @@ class _PageReplayingReaders:
             statement=mock_statement_with_schema,
             execution_mode=mode,
             as_dict=False,
+            pending_ctx=pending_ctx,
         )
 
 
@@ -603,11 +609,9 @@ class TestBlockingIterationToleratesPageTimeouts(_PageReplayingReaders):
         assert reader.fetchone() == (1, "n1", 100)  # the caller's own retry works: state intact
 
 
-class TestNotReadyResults(_PageReplayingReaders):
-    """`ResultsNotReadyError` (a 409 "not ready", or a 200 with no data) is "nothing yet" (#357):
-    the reader checks the statement's status, raising if it failed, stopped or was deleted, and
-    otherwise asks for the same page again. Blocking reads keep at it within their window, which a
-    not-ready answer does not restart; a non-blocking fetch returns empty."""
+class _StatusCheckingReaders(_PageReplayingReaders):
+    """Readers that refresh their statement's status (#357), under a fake clock: `status` sets
+    the phase the refresh reports."""
 
     NAME = "test-query"
 
@@ -642,6 +646,13 @@ class TestNotReadyResults(_PageReplayingReaders):
     @staticmethod
     def _not_ready() -> ResultsNotReadyError:
         return ResultsNotReadyError("not ready (409)", "test-query", http_status_code=409)
+
+
+class TestNotReadyResults(_StatusCheckingReaders):
+    """`ResultsNotReadyError` (a 409 "not ready", or a 200 with no data) is "nothing yet" (#357):
+    the reader checks the statement's status, raising if it failed, stopped or was deleted, and
+    otherwise asks for the same page again. Blocking reads keep at it within their window, which a
+    not-ready answer does not restart; a non-blocking fetch returns empty."""
 
     def test_iteration_asks_for_the_same_page_again(
         self, mock_connection, mock_statement_with_schema, status
@@ -949,3 +960,194 @@ class TestNotReadyResults(_PageReplayingReaders):
 
         assert reader.fetchall() == [(1, "n1", 100)]
         assert reader.metrics.fetch_request_secs == pytest.approx(5.5)
+
+
+class TestPendingStatementWatch(_StatusCheckingReaders):
+    """execute() returns as soon as a query has traits, often while it is still PENDING (#357).
+    While its statement is PENDING, a reader refreshes the status after each empty or not-ready
+    answer: it raises if the statement broke, ran out of compute pool, or is still PENDING past
+    execute()'s timeout, and stops looking once the statement is RUNNING. Rows are read as they
+    come, PENDING or not."""
+
+    @pytest.fixture
+    def statuses(self, mock_connection, row_type_registry, statement_response_factory):
+        """Set the phases successive status refreshes report."""
+
+        def set_statuses(*phases: str, scaling_state: str = "OK") -> None:
+            mock_connection._statements.get.side_effect = [
+                Statement.from_response(
+                    row_type_registry,
+                    statement_response_factory(
+                        name=self.NAME, phase=phase, scaling_state=scaling_state
+                    ),
+                )
+                for phase in phases
+            ]
+
+        mock_connection._statements.latest_exception_message.return_value = None
+        return set_statuses
+
+    @pytest.fixture
+    def pending_statement(self, mock_statement_with_schema):
+        mock_statement_with_schema.phase = Phase.PENDING
+        return mock_statement_with_schema
+
+    def _empty(self):
+        return ([], self.PAGE_TOKEN)
+
+    def test_empty_pages_refresh_the_status_until_running(
+        self, mock_connection, pending_statement, statuses
+    ):
+        statuses("PENDING", "RUNNING")
+        reader = self._reader(
+            mock_connection,
+            pending_statement,
+            ExecutionMode.STREAMING_QUERY,
+            self._empty(),
+            self._empty(),
+            self._empty(),
+            (self._rows(1), None),
+        )
+
+        assert list(reader) == [(1, "n1", 100)]
+        assert mock_connection._statements.get.call_count == 2  # not after RUNNING was seen
+
+    def test_rows_served_while_pending_need_no_status_refresh(
+        self, mock_connection, pending_statement, statuses
+    ):
+        reader = self._reader(
+            mock_connection, pending_statement, ExecutionMode.SNAPSHOT, (self._rows(1), None)
+        )
+
+        assert list(reader) == [(1, "n1", 100)]
+        mock_connection._statements.get.assert_not_called()
+
+    def test_a_running_statement_s_empty_pages_need_no_status_refresh(
+        self, mock_connection, mock_statement_with_schema, statuses
+    ):
+        mock_statement_with_schema.phase = Phase.RUNNING
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.STREAMING_QUERY,
+            self._empty(),
+            (self._rows(1), None),
+        )
+
+        assert list(reader) == [(1, "n1", 100)]
+        mock_connection._statements.get.assert_not_called()
+
+    def test_a_statement_failing_while_pending_raises(
+        self, mock_connection, pending_statement, statuses
+    ):
+        statuses("FAILED")
+        reader = self._reader(
+            mock_connection, pending_statement, ExecutionMode.STREAMING_QUERY, self._empty()
+        )
+
+        with pytest.raises(OperationalError, match=f"Statement '{self.NAME}' failed"):
+            reader.fetchone()
+
+    def test_pool_exhaustion_deletes_the_statement_and_raises(
+        self, mock_connection, pending_statement, statuses
+    ):
+        statuses("PENDING", scaling_state="POOL_EXHAUSTED")
+        reader = self._reader(
+            mock_connection, pending_statement, ExecutionMode.STREAMING_QUERY, self._empty()
+        )
+
+        with pytest.raises(ComputePoolExhaustedError) as exc_info:
+            reader.fetchone()
+
+        assert exc_info.value.statement_deleted is True
+        mock_connection.delete_statement.assert_called_once_with(self.NAME)
+        pending_statement.set_deleted.assert_called_once()  # the cursor's copy, shared
+
+    def test_still_pending_past_execute_s_timeout_raises(
+        self, mock_connection, pending_statement, statuses, fake_clock
+    ):
+        """execute()'s timeout bounds the time a statement may stay PENDING, as it did when
+        execute() waited for RUNNING itself; empty pages don't extend it."""
+        statuses("PENDING", "PENDING", "PENDING")
+
+        def slow_empty(*_args, ctx):  # noqa: ARG001
+            fake_clock[0] += 3.0
+            return self._empty()
+
+        reader = self._reader(
+            mock_connection,
+            pending_statement,
+            ExecutionMode.STREAMING_QUERY,
+            pending_ctx=Context(deadline=fake_clock[0] + 5.0),
+        )
+        mock_connection._get_statement_results.side_effect = slow_empty
+
+        with pytest.raises(OperationalError, match="still PENDING"):
+            next(reader)
+
+        # 3s leaves time; 6s is past the 5s deadline.
+        assert mock_connection._get_statement_results.call_count == 2
+
+    def test_execute_s_timeout_no_longer_applies_once_running(
+        self, mock_connection, pending_statement, statuses, fake_clock
+    ):
+        statuses("RUNNING")
+        reader = self._reader(
+            mock_connection,
+            pending_statement,
+            ExecutionMode.STREAMING_QUERY,
+            self._empty(),
+            self._empty(),
+            (self._rows(1), None),
+            pending_ctx=Context(deadline=fake_clock[0] - 1.0),
+        )
+
+        assert list(reader) == [(1, "n1", 100)]
+
+    def test_status_refreshes_timing_out_past_execute_s_timeout_raise(
+        self, mock_connection, pending_statement, statuses, fake_clock
+    ):
+        """A refresh that times out is put off only while execute()'s timeout has time left:
+        empty pages restart a blocking read's window, so otherwise a statement whose status
+        can't be fetched could be waited on forever."""
+        mock_connection._statements.get.side_effect = RequestTimeoutError("slow")
+
+        def slow_empty(*_args, ctx):  # noqa: ARG001
+            fake_clock[0] += 3.0
+            return self._empty()
+
+        reader = self._reader(
+            mock_connection,
+            pending_statement,
+            ExecutionMode.STREAMING_QUERY,
+            pending_ctx=Context(deadline=fake_clock[0] + 5.0),
+        )
+        mock_connection._get_statement_results.side_effect = slow_empty
+
+        with pytest.raises(OperationalError, match="execute\\(\\)'s timeout") as exc_info:
+            next(reader)
+
+        assert isinstance(exc_info.value.__cause__, RequestTimeoutError)
+        # 3s leaves time; 6s is past the 5s deadline.
+        assert mock_connection._get_statement_results.call_count == 2
+
+    def test_a_status_refresh_timing_out_after_an_empty_page_is_tried_again_later(
+        self, mock_connection, pending_statement, statuses
+    ):
+        """The page was progress; a slow status refresh only postpones the check."""
+        statuses("RUNNING")
+        mock_connection._statements.get.side_effect = [
+            RequestTimeoutError("slow"),
+            *mock_connection._statements.get.side_effect,
+        ]
+        reader = self._reader(
+            mock_connection,
+            pending_statement,
+            ExecutionMode.STREAMING_QUERY,
+            self._empty(),
+            self._empty(),
+            (self._rows(1), None),
+        )
+
+        assert list(reader) == [(1, "n1", 100)]
+        assert mock_connection._statements.get.call_count == 2

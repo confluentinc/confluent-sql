@@ -13,11 +13,17 @@ there instead of being duplicated here:
   `test_execute_snapshot_ddl_ctas_raises_when_it_fails_at_run_time`.
 - 3 (materialized tables), in test_fetch.py: `TestExecuteMaterializedTableDDL`.
 - 4a (snapshot CTAS), in test_fetch.py: `test_execute_snapshot_ddl_ctas_submits_finite_statement`.
-- 6c (observed at RUNNING), in test_cursor.py:
+- 6c (observed before terminal), in test_cursor.py:
   `test_snapshot_bounded_append_only_query_ready_at_running`. It needs the large, continuously
-  generated demo source to catch RUNNING; 6c here checks the exact rows over a static table.
+  generated demo source to catch it before COMPLETED; 6c here checks the exact rows over a static
+  table.
 
-Run the whole matrix, before and after each readiness change: `uv run pytest -m fetch_readiness`.
+A query is ready as soon as its status carries traits, so execute() returns it PENDING or RUNNING
+(#357): status responses carry traits from the first poll after submission.
+
+Run the whole matrix, before and after each readiness change:
+`uv run pytest -m fetch_readiness -n 6 --dist=load` (the default `loadscope` runs this module's
+tests on one worker).
 """
 
 import copy
@@ -45,6 +51,9 @@ from confluent_sql.statement import Phase, Statement
 
 pytestmark = [pytest.mark.fetch_readiness, pytest.mark.slow]
 
+BEFORE_TERMINAL = (Phase.PENDING, Phase.RUNNING)
+"""The phases a query is readable in before it ends."""
+
 EXECUTE_TIMEOUT_SECS = 120
 """Every execute() here: generous for a cold compute-pool start over a suite-created table
 (#227, #231), yet short enough that a readiness regression costs minutes, not a hang."""
@@ -55,8 +64,8 @@ Streaming sinks commit on checkpoints, so a filled sink can lag by a minute or m
 
 BIG_TABLE_ROWS = 10_000
 """Rows in the static table behind rows 5b, 6c and 6d: n = 0..9999. Big enough that a bounded
-streaming scan of it should still be RUNNING when its first results are readable; if 6d stops
-observing RUNNING at return, size this up rather than loosening the assertions."""
+streaming scan of it should not yet have ended when its first results are readable; if 6d starts
+observing a terminal phase at return, size this up rather than loosening the assertions."""
 
 BOUNDED_BY_LATEST_OFFSET = StatementProperties(scan_bounded_mode=ScanBoundedMode.LATEST_OFFSET)
 """The reporter's setting: bounds every table scan of a streaming statement at the latest offset."""
@@ -203,11 +212,12 @@ class QueryCase:
     is_bounded: bool
     is_append_only: bool
     expected_rows: list[tuple]
-    phase_at_return: Phase | None = None
-    """The phase execute() must return in, or None where timing makes it unpredictable."""
+    phases_at_return: tuple[Phase, ...] | None = None
+    """The phases execute() must return in, or None where timing makes it unpredictable."""
     properties: StatementProperties | None = None
     record_first_rows_phase: bool = False
-    """Also require the first page carrying rows to have been served while RUNNING."""
+    """Also require the first page carrying rows to have been served before the statement
+    ended (while PENDING or RUNNING)."""
     expected_counter: Counter = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -220,8 +230,9 @@ BIG_SAMPLED_ROWS = [(n,) for n in range(0, BIG_TABLE_ROWS, 1000)]
 
 class _ReadableTooLate(AssertionError):
     """A query became readable later than its case requires: execute() returned past the expected
-    phase, or its first rows were served after RUNNING. Raised only once the traits, schema and
-    results have all checked out, so a readiness regression is told apart from a wrong answer."""
+    phases, or its first rows were served only once the statement had ended. Raised only once the
+    traits, schema and results have all checked out, so a readiness regression is told apart from
+    a wrong answer."""
 
 
 QUERY_CASES = [
@@ -236,7 +247,8 @@ QUERY_CASES = [
         ),
         id="1a-fast-snapshot-select",
     ),
-    # 5a: bounded + non-append-only, finishing in moments: RUNNING or COMPLETED at return.
+    # 5a: bounded + non-append-only, finishing in moments: any of PENDING, RUNNING or COMPLETED
+    # at return.
     pytest.param(
         QueryCase(
             STREAMING,
@@ -248,7 +260,7 @@ QUERY_CASES = [
         id="5a-streaming-sourceless-aggregation",
     ),
     # 5b: the #357 bug. A streaming changelog over a table, bounded by statement property: it must
-    # be readable while RUNNING. (It was held back until terminal by the removed clause.)
+    # be readable before it ends. (It was held back until terminal by the removed clause.)
     pytest.param(
         QueryCase(
             STREAMING,
@@ -256,7 +268,7 @@ QUERY_CASES = [
             is_bounded=True,
             is_append_only=False,
             expected_rows=[(BIG_TABLE_ROWS,)],
-            phase_at_return=Phase.RUNNING,
+            phases_at_return=BEFORE_TERMINAL,
             properties=BOUNDED_BY_LATEST_OFFSET,
             record_first_rows_phase=True,
         ),
@@ -269,13 +281,13 @@ QUERY_CASES = [
             is_bounded=True,
             is_append_only=False,
             expected_rows=BIG_ROWS_PER_KEY,
-            phase_at_return=Phase.RUNNING,
+            phases_at_return=BEFORE_TERMINAL,
             properties=BOUNDED_BY_LATEST_OFFSET,
             record_first_rows_phase=True,
         ),
         id="5b-streaming-bounded-group-by",
     ),
-    # 6a-6d: the fallthrough, ready at RUNNING.
+    # 6a-6d: the fallthrough, ready before terminal.
     pytest.param(
         QueryCase(
             STREAMING,
@@ -283,7 +295,7 @@ QUERY_CASES = [
             is_bounded=False,
             is_append_only=True,
             expected_rows=[(n,) for n in range(1, 11)],
-            phase_at_return=Phase.RUNNING,
+            phases_at_return=BEFORE_TERMINAL,
         ),
         id="6a-streaming-unbounded-append-only",
     ),
@@ -294,7 +306,7 @@ QUERY_CASES = [
             is_bounded=False,
             is_append_only=False,
             expected_rows=[(0, 5), (1, 5)],
-            phase_at_return=Phase.RUNNING,
+            phases_at_return=BEFORE_TERMINAL,
         ),
         id="6b-streaming-unbounded-changelog",
     ),
@@ -308,7 +320,7 @@ QUERY_CASES = [
         ),
         id="6c-snapshot-bounded-append-only",
     ),
-    # 6d: 5b's control. The same table and property, but append-only: readable at RUNNING.
+    # 6d: 5b's control. The same table and property, but append-only: readable before terminal.
     pytest.param(
         QueryCase(
             STREAMING,
@@ -316,7 +328,7 @@ QUERY_CASES = [
             is_bounded=True,
             is_append_only=True,
             expected_rows=BIG_SAMPLED_ROWS,
-            phase_at_return=Phase.RUNNING,
+            phases_at_return=BEFORE_TERMINAL,
             properties=BOUNDED_BY_LATEST_OFFSET,
             record_first_rows_phase=True,
         ),
@@ -396,8 +408,10 @@ def test_query_reads_correct_results(
         assert traits == ("SELECT", case.is_bounded, case.is_append_only)
         assert statement.schema is not None
         too_late = []
-        if case.phase_at_return is not None and statement.phase is not case.phase_at_return:
-            too_late.append(f"execute() returned at {statement.phase}, not {case.phase_at_return}")
+        if case.phases_at_return is not None and statement.phase not in case.phases_at_return:
+            too_late.append(
+                f"execute() returned at {statement.phase}, not one of {case.phases_at_return}"
+            )
 
         if case.is_bounded:
             rows = _read_bounded_to_end(cursor)
@@ -405,8 +419,8 @@ def test_query_reads_correct_results(
             rows = _read_unbounded_until(cursor, case.expected_counter)
         assert Counter(rows) == case.expected_counter
 
-        if first_rows is not None and first_rows.get("phase") is not Phase.RUNNING:
-            too_late.append(f"first rows were served at {first_rows.get('phase')}, not RUNNING")
+        if first_rows is not None and first_rows.get("phase") not in BEFORE_TERMINAL:
+            too_late.append(f"first rows were served at {first_rows.get('phase')}, after it ended")
         if too_late:
             raise _ReadableTooLate("; ".join(too_late))
     finally:
@@ -475,10 +489,10 @@ def test_run_time_failure_raises(
 def test_statement_without_traits_waits_then_reads(
     populated_table_connection: Connection, test_table_name: str, mocker
 ):
-    """Row 2: the first PENDING status responses carry no traits (#194). Whether the readiness wait
-    sees one live depends on timing (its first poll may already see RUNNING), so the real status
-    route's first answer is rewritten into a traits-free PENDING one, and later answers pass
-    through untouched. The wait must poll past it, then read correctly."""
+    """Row 2: a PENDING status without traits (#194) isn't ready. Live, only the submit response
+    lacks them (status polls carry traits from the first), so the real status route's first answer
+    is rewritten into a traits-free PENDING one, and later answers pass through untouched. The
+    wait must poll past it, then read correctly."""
     connection = populated_table_connection
     real_get_statement = connection._get_statement
     polls = 0

@@ -517,9 +517,9 @@ for statement in statements:
 stmt = connection.get_statement("my-statement-name")
 print(f"Status: {stmt.phase}")  # PENDING, RUNNING, COMPLETED, FAILED, etc.
 
-# Check if results are ready
+# Check whether results can be read: true for a query from PENDING on (once the
+# server reports its traits), for a write or DDL statement once it is settled
 if stmt.can_fetch_results(ExecutionMode.SNAPSHOT):
-    # Results are available
     ...
 
 # Refresh a Statement object with latest server state
@@ -1226,6 +1226,13 @@ A statement found FAILED raises `OperationalError`, whose message ends with the 
 COMPLETED but whose results still aren't readable 10 seconds on raises `OperationalError`
 ("completed, but its results could not be read") instead of being asked about forever.
 
+`execute()` returns a query as soon as the server has accepted it, usually while it is still
+`PENDING`, so the first fetches do the waiting that `execute()` used to. While the statement is
+`PENDING`, every empty page or not-ready answer is followed by a status check, which raises if it
+failed, raises `ComputePoolExhaustedError` (after deleting the statement) if its compute pool is
+exhausted, and raises `OperationalError` if it is still `PENDING` when `execute()`'s `timeout` runs
+out. Once the statement is `RUNNING`, those checks stop.
+
 **`StatementStoppedError` Attributes:**
 
 - `statement_name` - Name of the stopped statement
@@ -1242,18 +1249,17 @@ cursor = connection.streaming_cursor()
 
 try:
     cursor.execute("SELECT * FROM streaming_orders")
-except ComputePoolExhaustedError:
-    # Raised at submission time if compute pool has no resources
-    print("Compute pool exhausted, cannot submit query")
-    raise
-
-try:
     while cursor.may_have_results:
         row = cursor.fetchone()
         if row:
             process(row)
         else:
             time.sleep(0.1)
+except ComputePoolExhaustedError:
+    # Raised by execute() or, since execute() returns a query while it is still PENDING, by
+    # the first fetches: the compute pool has no resources for it
+    print("Compute pool exhausted, query not run")
+    raise
 except StatementStoppedError as e:
     # Raised during result processing if statement stops unexpectedly
     print(f"Query stopped: {e.statement_name}")
@@ -1287,7 +1293,7 @@ cursor.execute(
 | ------------------ | --------------------------------- | ---------- | ------------------------------------------------------------------ |
 | `statement_text`   | `str`                             | (required) | SQL statement to execute                                           |
 | `parameters`       | `tuple \| list \| None`           | None       | Parameter values for parameterized statements                      |
-| `timeout`          | `int`                             | 3000       | Max seconds to wait for statement to reach RUNNING/COMPLETED phase |
+| `timeout`          | `int`                             | 3000       | Max seconds to wait for the statement to be ready; for a query, also how long it may stay PENDING while results are read (see below) |
 | `statement_name`   | `str \| None`                     | None       | Custom statement identifier (defaults to UUID)                     |
 | `statement_labels` | `list[str] \| None`               | None       | List of labels for grouping related statements                     |
 | `properties`       | `dict[str, str \| int \| bool] \| StatementProperties \| None` | None | [Statement properties](#statement-properties) to set for execution |
