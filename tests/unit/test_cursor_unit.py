@@ -18,6 +18,7 @@ from confluent_sql.exceptions import (
     OperationalError,
     ProgrammingError,
     RequestTimeoutError,
+    StatementNotFoundError,
     StatementStoppedError,
 )
 from confluent_sql.execution_mode import ExecutionMode
@@ -1424,6 +1425,99 @@ class TestClose:
 
         assert mock_connection_cursor.is_closed is True
         assert mock_connection_cursor.rowcount == -1
+
+    # execute() returns a query while it is still PENDING or RUNNING (#357), so by close() the
+    # cursor's copy of the statement is usually stale: close() looks again before deciding.
+
+    def _closing(self, cursor_with_statement_factory, statement_factory, phase, *refreshed):
+        """A cursor whose statement was last seen in `phase`, and whose status refresh answers
+        with `refreshed`: a phase to report, or an exception to raise."""
+        cursor = cursor_with_statement_factory(phase=phase)
+        cursor._connection._statements.get.side_effect = [  # type: ignore[attr-defined]
+            r if isinstance(r, Exception) else statement_factory(phase=r) for r in refreshed
+        ]
+        return cursor
+
+    def test_close_deletes_a_statement_that_settled_since_execute(
+        self, cursor_with_statement_factory, statement_factory
+    ):
+        cursor = self._closing(
+            cursor_with_statement_factory, statement_factory, "PENDING", "COMPLETED"
+        )
+        name = cursor.statement.name
+
+        cursor.close()
+
+        cursor._connection.delete_statement.assert_called_once_with(name)  # type: ignore[attr-defined]
+        assert cursor.statement.is_deleted
+
+    def test_close_leaves_a_statement_that_is_still_running(
+        self, cursor_with_statement_factory, statement_factory
+    ):
+        cursor = self._closing(
+            cursor_with_statement_factory, statement_factory, "PENDING", "RUNNING"
+        )
+
+        cursor.close()
+
+        cursor._connection.delete_statement.assert_not_called()  # type: ignore[attr-defined]
+        assert cursor.is_closed
+
+    def test_close_needs_no_refresh_for_a_statement_already_settled(
+        self, cursor_with_statement_factory, statement_factory
+    ):
+        cursor = self._closing(cursor_with_statement_factory, statement_factory, "COMPLETED")
+
+        cursor.close()
+
+        cursor._connection._statements.get.assert_not_called()  # type: ignore[attr-defined]
+        cursor._connection.delete_statement.assert_called_once()  # type: ignore[attr-defined]
+
+    def test_close_bounds_its_refresh_by_the_request_timeout(
+        self, cursor_with_statement_factory, statement_factory
+    ):
+        """close() mustn't hang on a slow server through the GET's retries."""
+        cursor = self._closing(
+            cursor_with_statement_factory, statement_factory, "RUNNING", "RUNNING"
+        )
+
+        cursor.close()
+
+        ctx = cursor._connection._statements.get.call_args.kwargs["ctx"]  # type: ignore[attr-defined]
+        remaining = ctx.remaining_secs()
+        assert remaining is not None
+        assert remaining <= cursor._connection.timeouts.httpx_request_timeout_secs
+
+    def test_close_marks_a_statement_found_gone_deleted(
+        self, cursor_with_statement_factory, statement_factory
+    ):
+        cursor = self._closing(
+            cursor_with_statement_factory,
+            statement_factory,
+            "RUNNING",
+            StatementNotFoundError("gone", "x"),
+        )
+
+        cursor.close()
+
+        cursor._connection.delete_statement.assert_not_called()  # type: ignore[attr-defined]
+        assert cursor.statement.is_deleted
+
+    def test_close_survives_a_failed_refresh(
+        self, cursor_with_statement_factory, statement_factory, caplog
+    ):
+        cursor = self._closing(
+            cursor_with_statement_factory,
+            statement_factory,
+            "RUNNING",
+            RequestTimeoutError("slow"),
+        )
+
+        cursor.close()
+
+        assert cursor.is_closed
+        cursor._connection.delete_statement.assert_not_called()  # type: ignore[attr-defined]
+        assert "slow" in caplog.text
 
     def test_close_releases_result_reader(self, mock_connection_cursor: Cursor):
         """Test that closing the cursor releases the result reader reference."""

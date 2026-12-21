@@ -746,6 +746,38 @@ class TestCursor:
         # null_ok is False
         assert description[0][6] is False
 
+    def test_close_deletes_a_snapshot_query_once_it_has_completed(self, connection: Connection):
+        """execute() returns a query still PENDING or RUNNING (#357), so the cursor's copy of
+        the statement is stale by close(). close() looks again, sees it COMPLETED, and deletes
+        it, rather than leaving a finished statement behind."""
+        cursor = connection.cursor()
+        try:
+            cursor.execute(SINGLE_COLUMN_QUERY)
+            name = cursor.statement.name
+            assert cursor.fetchall()
+            poll_until(
+                lambda _ctx: connection.get_statement(name).phase is Phase.COMPLETED or None,
+                timeout=60,
+                on_timeout=lambda: OperationalError(f"Statement {name} not COMPLETED in 60s"),
+            )
+        finally:
+            cursor.close()
+
+        assert cursor.statement.is_deleted
+
+        def gone(_ctx) -> bool | None:
+            try:
+                connection.get_statement(name)
+            except StatementNotFoundError:
+                return True
+            return None
+
+        poll_until(
+            gone,
+            timeout=DELETION_VISIBLE_TIMEOUT_SECS,
+            on_timeout=lambda: OperationalError(f"Statement {name} still exists after close()"),
+        )
+
     def test_unbounded_query_with_finite_statement(self, cursor: Cursor):
         # Cursor fixture factory provides snapshot (bounded) cursors by default.
         assert cursor._execution_mode.is_snapshot is True
