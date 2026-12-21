@@ -201,6 +201,28 @@ class TestExecute:
         assert mock_connection_cursor._statement is not None
         assert mock_connection_cursor._statement.phase.name == "FAILED"
 
+    def test_execute_names_a_failed_statements_cause_from_its_exceptions(
+        self,
+        mock_connection_cursor: Cursor,
+        statement_response_factory: StatementResponseFactory,
+    ):
+        """A run-time failure's status detail only paraphrases it; the FAILED error also carries
+        the latest /exceptions message, as the result readers' does (#357)."""
+        connection = mock_connection_cursor._connection
+        connection._get_statement.return_value = statement_response_factory(  # type: ignore
+            phase="FAILED", status_detail="a value could not be converted to a numeric"
+        )
+        connection._statements.latest_exception_message.return_value = (  # type: ignore
+            "Failed to parse number: Invalid character found."
+        )
+
+        with pytest.raises(OperationalError) as exc_info:
+            mock_connection_cursor.execute("SELECT 1 AS col")
+
+        message = str(exc_info.value)
+        assert "failed: a value could not be converted to a numeric" in message
+        assert message.endswith("Cause: Failed to parse number: Invalid character found.")
+
     def test_execute_calls_raise_if_statement_is_broken_for_degraded_statement(
         self,
         mock_connection_cursor: Cursor,
