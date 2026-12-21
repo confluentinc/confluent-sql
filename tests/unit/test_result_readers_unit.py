@@ -42,8 +42,11 @@ def schema_fixture():
 
 @pytest.fixture
 def mock_connection():
-    """Create a mock connection for testing."""
-    return MagicMock()
+    """Create a mock connection for testing, with a real blocking-read window: readers do
+    arithmetic on it (a retry's pacing pause is capped by the time it leaves)."""
+    connection = MagicMock()
+    connection.timeouts.statement_results_response_wallclock_secs = 30.0
+    return connection
 
 
 @pytest.fixture
@@ -121,11 +124,6 @@ class TestRowFormatter:
 
 class TestAppendOnlyResultReader:
     """Tests for AppendOnlyResultReader initialization and lazy formatter creation."""
-
-    @pytest.fixture
-    def mock_connection(self):
-        """Create a mock connection for testing result readers."""
-        return MagicMock()
 
     @pytest.fixture
     def mock_statement_without_schema(self):
@@ -615,8 +613,16 @@ class TestNotReadyResults(_PageReplayingReaders):
 
     @pytest.fixture(autouse=True)
     def fake_clock(self, monkeypatch):
+        """Fake time; a sleep advances it and is recorded in `self.slept`."""
         clock = [1000.0]
+        self.slept: list[float] = []
+
+        def sleep(secs: float) -> None:
+            self.slept.append(secs)
+            clock[0] += secs
+
         monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "sleep", sleep)
         return clock
 
     @pytest.fixture
@@ -800,6 +806,42 @@ class TestNotReadyResults(_PageReplayingReaders):
         with pytest.raises(RequestTimeoutError):
             reader.fetchone()
         assert reader.fetchone() == (1, "n1", 100)  # state intact: the caller's retry works
+
+    def test_a_retry_pause_is_capped_by_the_window_and_no_request_outlives_it(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        """A pacing pause longer than the window left must not overrun it, nor be followed by a
+        request the window can't wait for: the read reports not ready at the deadline."""
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.SNAPSHOT,
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+        mock_connection.statement_results_page_fetch_pause_secs = self.WINDOW_SECS + 10
+
+        with pytest.raises(ResultsNotReadyError, match="30"):
+            next(reader)
+
+        assert sum(self.slept) == pytest.approx(self.WINDOW_SECS)
+        assert mock_connection._get_statement_results.call_count == 1
+
+    def test_a_retry_pause_that_fits_the_window_is_served_whole(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.SNAPSHOT,
+            self._not_ready(),
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+        mock_connection.statement_results_page_fetch_pause_secs = 10.0
+
+        assert list(reader) == [(1, "n1", 100)]
+        assert self.slept == [pytest.approx(10.0), pytest.approx(10.0)]
 
     def test_not_ready_answers_are_counted_apart_from_pages(
         self, mock_connection, mock_statement_with_schema, status

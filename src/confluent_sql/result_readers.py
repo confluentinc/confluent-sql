@@ -35,6 +35,7 @@ from .context import BACKGROUND, Context
 from .exceptions import (
     InterfaceError,
     NotSupportedError,
+    OperationalError,
     RequestTimeoutError,
     ResultsNotReadyError,
     StatementDeletedError,
@@ -208,6 +209,12 @@ class DictRowFormatter(RowFormatter):
             A dictionary mapping column names to values.
         """
         return dict(zip(self._column_names, row, strict=True))
+
+
+def _expired(ctx: Context) -> bool:
+    """Whether `ctx` has a deadline and it has passed."""
+    remaining = ctx.remaining_secs()
+    return remaining is not None and remaining <= 0
 
 
 class ResultReader(Generic[ReaderOutput], abc.ABC):
@@ -550,6 +557,8 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
         mode, which return immediately with None/empty list if no data is buffered.
         """
         run_ctx: Context | None = None
+        # Why the run's last attempt served nothing, raised if the window ends before another.
+        last_error: OperationalError | None = None
         while True:
             # If buffer has results, return one immediately
             if len(self._results) > 0:
@@ -571,43 +580,56 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
             # Each fetch is bounded by the run's `Context`, created when a run starts and kept
             # until a response ends it: the request itself is capped at the time the window has
             # left, so a fetch started near its end cannot run past it. The window bounds server
-            # response time, so the pacing pause is served before it starts, not charged to it.
+            # response time, so the run's first pacing pause is served before it starts, not
+            # charged to it. A retry's pause falls inside the window, so it is capped at the time
+            # left, and a retry the window has no time left for is not sent.
             if run_ctx is None:
                 self._pause_before_fetch()
                 run_ctx = BACKGROUND.with_timeout(
                     self._connection.timeouts.statement_results_response_wallclock_secs
                 )
+            else:
+                self._pause_before_fetch(max_secs=run_ctx.remaining_secs())
+                if _expired(run_ctx) and last_error is not None:
+                    raise last_error
             try:
                 served = self._fetch_next_page(ctx=run_ctx)
             except RequestTimeoutError as e:
-                remaining = run_ctx.remaining_secs()
-                if remaining is not None and remaining <= 0:
+                if _expired(run_ctx):
                     raise
                 logger.info(
-                    f"Results page fetch timed out ({remaining:.1f}s left), will retry: {e}"
+                    f"Results page fetch timed out ({run_ctx.remaining_secs():.1f}s left),"
+                    f" will retry: {e}"
                 )
+                last_error = e
             else:
                 if served:
                     run_ctx = None
+                    last_error = None
                 else:
-                    remaining = run_ctx.remaining_secs()
-                    if remaining is not None and remaining <= 0:
-                        window = self._connection.timeouts.statement_results_response_wallclock_secs
-                        raise ResultsNotReadyError(
-                            f"Results for statement '{self._statement.name}' were not readable"
-                            f" within {window}s",
-                            self._statement.name,
-                        )
+                    window = self._connection.timeouts.statement_results_response_wallclock_secs
+                    last_error = ResultsNotReadyError(
+                        f"Results for statement '{self._statement.name}' were not readable"
+                        f" within {window}s",
+                        self._statement.name,
+                    )
+                    if _expired(run_ctx):
+                        raise last_error
 
-    def _pause_before_fetch(self) -> None:
+    def _pause_before_fetch(self, max_secs: float | None = None) -> None:
         """Sleep out what is left of the configured pause since the last fetch, if anything, so the
-        endpoint is not hit more often than that. Idempotent: once slept, a repeat call finds the
-        pause elapsed and does nothing."""
+        endpoint is not hit more often than that, but for at most `max_secs` (the time a deadline
+        leaves; None for no cap). Idempotent: once slept, a repeat call finds the pause elapsed
+        and does nothing."""
         if self._most_recent_results_fetch_time is None:
             return
         elapsed_secs = time.monotonic() - self._most_recent_results_fetch_time
         if elapsed_secs < self._connection.statement_results_page_fetch_pause_secs:
             pause_secs = self._connection.statement_results_page_fetch_pause_secs - elapsed_secs
+            if max_secs is not None:
+                pause_secs = min(pause_secs, max_secs)
+            if pause_secs <= 0:
+                return
             time.sleep(pause_secs)
             self._metrics.paused_before_fetch(pause_secs)
 
@@ -633,7 +655,7 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
         if not self._statement.schema:
             raise InterfaceError("Trying to fetch results for a non-query statement")
 
-        self._pause_before_fetch()
+        self._pause_before_fetch(max_secs=ctx.remaining_secs())
         self._metrics.prep_for_fetch()
 
         # Get (possibly empty) list of ChangelogRow results from the server and the next page link,
