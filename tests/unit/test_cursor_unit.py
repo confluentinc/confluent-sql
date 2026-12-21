@@ -1411,17 +1411,18 @@ class TestClose:
 
         # Simulate that the prior statement was deletable.
         mock_connection_cursor._statement = mocker.Mock()
+        mock_connection_cursor._statement.is_deleted = False  # type: ignore
+        mock_connection_cursor._statement.phase.is_terminal = True  # type: ignore
         mock_connection_cursor._statement.is_deletable = True  # type: ignore
 
-        # Set up that the delete_statement will raise.
-        delete_statement_spy = mocker.spy(mock_connection_cursor, "delete_statement")
-        # Make the delete_statement raise an error.
-        delete_statement_spy.side_effect = Exception("Delete failed")
+        # Make the deletion raise an error.
+        delete: Mock = mock_connection_cursor._connection._statements.delete  # type: ignore[assignment]
+        delete.side_effect = Exception("Delete failed")
 
-        # Closing the cursor should not raise despite the delete_statement error.
+        # Closing the cursor should not raise despite the deletion error.
         mock_connection_cursor.close()
 
-        delete_statement_spy.assert_called_once()
+        delete.assert_called_once()
 
         assert mock_connection_cursor.is_closed is True
         assert mock_connection_cursor.rowcount == -1
@@ -1433,23 +1434,44 @@ class TestClose:
         """A cursor whose statement was last seen in `phase`, and whose status refresh answers
         with `refreshed`: a phase to report, or an exception to raise."""
         cursor = cursor_with_statement_factory(phase=phase)
-        cursor._connection._statements.get.side_effect = [  # type: ignore[attr-defined]
+        cursor._statement_name_is_generated = True
+        statements = cursor._connection._statements  # type: ignore[attr-defined]
+        statements.get.side_effect = [
             r if isinstance(r, Exception) else statement_factory(phase=r) for r in refreshed
         ]
+        # As the real one does, deleting a `Statement` marks it deleted.
+        statements.delete.side_effect = lambda statement, **_: statement.set_deleted()
         return cursor
 
     def test_close_deletes_a_statement_that_settled_since_execute(
         self, cursor_with_statement_factory, statement_factory
     ):
+        """The refreshed copy only decides: the handle deleted (and marked so) is the one the
+        cursor already had, which a caller may have saved from `cursor.statement`."""
         cursor = self._closing(
             cursor_with_statement_factory, statement_factory, "PENDING", "COMPLETED"
         )
-        name = cursor.statement.name
+        tracked = cursor.statement
 
         cursor.close()
 
-        cursor._connection.delete_statement.assert_called_once_with(name)  # type: ignore[attr-defined]
-        assert cursor.statement.is_deleted
+        cursor._connection._statements.delete.assert_called_once()  # type: ignore[attr-defined]
+        assert cursor._connection._statements.delete.call_args.args == (tracked,)  # type: ignore[attr-defined]
+        assert cursor.statement is tracked
+        assert tracked.is_deleted
+
+    def test_close_never_waits_on_a_login_to_delete(
+        self, cursor_with_statement_factory, statement_factory
+    ):
+        """Nor does the deletion that may follow the refresh open an OAuth sign-in."""
+        cursor = self._closing(
+            cursor_with_statement_factory, statement_factory, "PENDING", "COMPLETED"
+        )
+
+        cursor.close()
+
+        ctx = cursor._connection._statements.delete.call_args.kwargs["ctx"]  # type: ignore[attr-defined]
+        assert ctx.interactive_reauth is False
 
     def test_close_leaves_a_statement_that_is_still_running(
         self, cursor_with_statement_factory, statement_factory
@@ -1460,7 +1482,7 @@ class TestClose:
 
         cursor.close()
 
-        cursor._connection.delete_statement.assert_not_called()  # type: ignore[attr-defined]
+        cursor._connection._statements.delete.assert_not_called()  # type: ignore[attr-defined]
         assert cursor.is_closed
 
     def test_close_needs_no_refresh_for_a_statement_already_settled(
@@ -1471,7 +1493,7 @@ class TestClose:
         cursor.close()
 
         cursor._connection._statements.get.assert_not_called()  # type: ignore[attr-defined]
-        cursor._connection.delete_statement.assert_called_once()  # type: ignore[attr-defined]
+        cursor._connection._statements.delete.assert_called_once()  # type: ignore[attr-defined]
 
     def test_close_bounds_its_refresh_and_never_waits_on_a_login(
         self, cursor_with_statement_factory, statement_factory
@@ -1500,15 +1522,44 @@ class TestClose:
         replacement = statement_factory(phase="COMPLETED")
         replacement.statement_id = "a-different-uid"
         cursor = cursor_with_statement_factory(phase="RUNNING")
+        cursor._statement_name_is_generated = True
         cursor._connection._statements.get.return_value = replacement  # type: ignore[attr-defined]
         tracked = cursor.statement
 
         cursor.close()
 
-        cursor._connection.delete_statement.assert_not_called()  # type: ignore[attr-defined]
+        cursor._connection._statements.delete.assert_not_called()  # type: ignore[attr-defined]
         assert cursor.statement is tracked
         assert tracked.is_deleted
         assert not replacement.is_deleted
+
+    def test_close_never_refreshes_a_statement_the_caller_named(
+        self, cursor_with_statement_factory, statement_factory
+    ):
+        """The statements API has no conditional DELETE (no `uid` or `resource_version`
+        precondition), so a name could pass to another statement between the refresh and the
+        DELETE. A `dbapi-{uuid4}` name the driver generated can't be reused; a caller's own name
+        can, so its statement is deleted on close only if already seen settled, as before."""
+        cursor = self._closing(
+            cursor_with_statement_factory, statement_factory, "RUNNING", "COMPLETED"
+        )
+        cursor._statement_name_is_generated = False
+
+        cursor.close()
+
+        cursor._connection._statements.get.assert_not_called()  # type: ignore[attr-defined]
+        cursor._connection._statements.delete.assert_not_called()  # type: ignore[attr-defined]
+        assert not cursor.statement.is_deleted
+
+    @pytest.mark.parametrize(
+        ("statement_name", "generated"), [(None, True), ("my-statement", False)]
+    )
+    def test_execute_records_who_named_the_statement(
+        self, mock_connection_cursor: Cursor, statement_name, generated
+    ):
+        mock_connection_cursor.execute("SELECT 1 AS col", statement_name=statement_name)
+
+        assert mock_connection_cursor._statement_name_is_generated is generated
 
     def test_close_marks_a_statement_found_gone_deleted(
         self, cursor_with_statement_factory, statement_factory
@@ -1522,7 +1573,7 @@ class TestClose:
 
         cursor.close()
 
-        cursor._connection.delete_statement.assert_not_called()  # type: ignore[attr-defined]
+        cursor._connection._statements.delete.assert_not_called()  # type: ignore[attr-defined]
         assert cursor.statement.is_deleted
 
     def test_close_survives_a_failed_refresh(
@@ -1538,7 +1589,7 @@ class TestClose:
         cursor.close()
 
         assert cursor.is_closed
-        cursor._connection.delete_statement.assert_not_called()  # type: ignore[attr-defined]
+        cursor._connection._statements.delete.assert_not_called()  # type: ignore[attr-defined]
         assert "slow" in caplog.text
 
     def test_close_releases_result_reader(self, mock_connection_cursor: Cursor):
