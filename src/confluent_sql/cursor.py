@@ -33,6 +33,7 @@ from .exceptions import (
     InterfaceError,
     OperationalError,
     ProgrammingError,
+    StatementNotFoundError,
 )
 from .execution_mode import ExecutionMode
 from .polling import poll_until
@@ -554,10 +555,15 @@ class Cursor(Generic[RowT_co]):
 
         If the statement is in a deletable state, it will also attempt to
         delete the statement from the server to free server-side resources.
+        `execute()` returns a query while it is still PENDING or RUNNING (#357), so if the
+        cursor's copy of the statement hasn't settled, its status is refreshed first (one request,
+        bounded by `Timeouts.httpx_request_timeout_secs` and never waiting on an OAuth browser
+        login; a failure is logged, not raised).
 
         Active statements (e.g., running streaming queries) will not be deleted.
         """
         if not self._closed:
+            self._refresh_unsettled_statement()
             if self._statement is not None and self._statement.is_deletable:
                 try:
                     # Delete the statement server-side. Our handle on it will then smell
@@ -571,6 +577,33 @@ class Cursor(Generic[RowT_co]):
             self.rowcount = -1
             self._closed = True
             self._result_reader = None
+
+    def _refresh_unsettled_statement(self) -> None:
+        """For close(): bring self._statement up to date if it may have settled since it was
+        last seen (not terminal and not deleted), so a finished statement is deleted. A
+        statement found gone is marked deleted, and so is one whose name now belongs to another
+        statement (a caller may reuse a name: a different server UID means this cursor's own
+        statement was deleted). Any other failure is logged and leaves it be."""
+        statement = self._statement
+        if statement is None or statement.is_deleted or statement.phase.is_terminal:
+            return
+        # Bounded, so close() can't hang through a slow GET's retries, and never blocking on an
+        # OAuth browser login: an expired session just fails the refresh.
+        ctx = BACKGROUND.with_timeout(
+            self._connection.timeouts.httpx_request_timeout_secs
+        ).without_interactive_reauth()
+        try:
+            current = self._connection._statements.get(statement.name, ctx=ctx)
+        except StatementNotFoundError:
+            statement.set_deleted()
+            return
+        except Exception as e:
+            logger.warning(f"Could not refresh statement {statement.name} during close: {e}")
+            return
+        if current.statement_id != statement.statement_id:
+            statement.set_deleted()
+            return
+        self._statement = current
 
     def setinputsizes(self, sizes: Any) -> None:
         """
