@@ -717,14 +717,9 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
         self._next_page = next_page_link
 
         if len(results) == 0:
-            # An empty page: nothing to process, but the fetch is accounted for. A statement that
-            # may still be PENDING is checked on: the page was progress, so a slow check is only
-            # put off to the next empty page.
+            # An empty page: nothing to process, but the fetch is accounted for.
             if self._awaiting_running:
-                try:
-                    self._raise_if_statement_broken(ctx)
-                except RequestTimeoutError as e:
-                    logger.info(f"Status check after an empty page timed out, will retry: {e}")
+                self._check_on_pending_statement(ctx)
             return True
 
         # Process each changelog row just fetched ...
@@ -761,6 +756,22 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
                 f"Statement '{self._statement.name}' completed, but its results could not be"
                 f" read: still not ready {waited:.1f}s after its status said COMPLETED"
             )
+
+    def _check_on_pending_statement(self, ctx: Context) -> None:
+        """After an empty page, check on a statement that may still be PENDING. The page was
+        progress, so a status check that times out is only put off to the next empty page, while
+        execute()'s timeout leaves time for one. Empty pages restart a blocking read's window, so
+        that timeout is the only bound on how long a statement whose status can't be fetched is
+        waited on."""
+        try:
+            self._raise_if_statement_broken(ctx)
+        except RequestTimeoutError as e:
+            if _expired(self._pending_ctx):
+                raise OperationalError(
+                    f"Statement '{self._statement.name}' could not be seen past PENDING before"
+                    " execute()'s timeout ran out: its status check timed out"
+                ) from e
+            logger.info(f"Status check after an empty page timed out, will retry: {e}")
 
     def _raise_if_statement_broken(self, ctx: Context) -> Statement:
         """Fetch the statement's current status and raise if it failed, stopped or was deleted,

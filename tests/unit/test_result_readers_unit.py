@@ -1104,6 +1104,33 @@ class TestPendingStatementWatch(_StatusCheckingReaders):
 
         assert list(reader) == [(1, "n1", 100)]
 
+    def test_status_refreshes_timing_out_past_execute_s_timeout_raise(
+        self, mock_connection, pending_statement, statuses, fake_clock
+    ):
+        """A refresh that times out is put off only while execute()'s timeout has time left:
+        empty pages restart a blocking read's window, so otherwise a statement whose status
+        can't be fetched could be waited on forever."""
+        mock_connection._statements.get.side_effect = RequestTimeoutError("slow")
+
+        def slow_empty(*_args, ctx):  # noqa: ARG001
+            fake_clock[0] += 3.0
+            return self._empty()
+
+        reader = self._reader(
+            mock_connection,
+            pending_statement,
+            ExecutionMode.STREAMING_QUERY,
+            pending_ctx=Context(deadline=fake_clock[0] + 5.0),
+        )
+        mock_connection._get_statement_results.side_effect = slow_empty
+
+        with pytest.raises(OperationalError, match="execute\\(\\)'s timeout") as exc_info:
+            next(reader)
+
+        assert isinstance(exc_info.value.__cause__, RequestTimeoutError)
+        # 3s leaves time; 6s is past the 5s deadline.
+        assert mock_connection._get_statement_results.call_count == 2
+
     def test_a_status_refresh_timing_out_after_an_empty_page_is_tried_again_later(
         self, mock_connection, pending_statement, statuses
     ):
