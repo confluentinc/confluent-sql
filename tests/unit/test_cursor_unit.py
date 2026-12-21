@@ -301,6 +301,29 @@ class TestExecute:
         assert mock_connection_cursor._statement.phase.name == "PENDING"
         assert mock_connection_cursor._statement.is_pool_exhausted
 
+    def test_execute_returns_a_pending_query_and_hands_its_reader_the_deadline(
+        self,
+        mock_connection_cursor: Cursor,
+        statement_response_factory: StatementResponseFactory,
+        mocker,
+    ):
+        """A query is ready once its status carries traits, while still PENDING (#357): execute()
+        returns after one poll, and the reader it installs carries execute()'s deadline to bound
+        how long the statement may stay PENDING."""
+        mock_connection_cursor._connection._get_statement.return_value = (  # type: ignore
+            statement_response_factory(phase="PENDING")
+        )
+        mocker.patch("time.sleep", return_value=None)
+
+        mock_connection_cursor.execute("SELECT 1 AS col", timeout=60)
+
+        assert mock_connection_cursor._connection._get_statement.call_count == 1  # type: ignore
+        assert mock_connection_cursor.statement.phase is Phase.PENDING
+        reader = mock_connection_cursor._result_reader
+        assert reader is not None
+        remaining = reader._pending_ctx.remaining_secs()
+        assert remaining is not None and 0 < remaining <= 60
+
     def test_execute_statement_times_out(
         self,
         mock_connection_cursor: Cursor,
@@ -308,8 +331,10 @@ class TestExecute:
         mocker,
     ):
         """Prove that if a statement does not become ready in time, we raise."""
-        # Mock the connection's _get_statement to always return a PENDING statement.
+        # Mock the connection's _get_statement to always return a PENDING statement without
+        # traits, which is never ready (a query with traits is ready while PENDING).
         pending_statement = statement_response_factory(phase="PENDING")
+        pending_statement["status"]["traits"] = None
 
         mock_connection_cursor._connection._get_statement.return_value = (  # type: ignore
             pending_statement
@@ -788,10 +813,11 @@ class TestExecute:
     @pytest.mark.parametrize(
         ("execution_mode", "sql_kind", "null_schema", "phases"),
         [
-            (ExecutionMode.SNAPSHOT, "SELECT", False, ["PENDING", "STOPPED"]),
+            # A query is ready while PENDING or RUNNING, so its stop is seen while STOPPING.
+            (ExecutionMode.SNAPSHOT, "SELECT", False, ["STOPPING", "STOPPED"]),
             # A snapshot CTAS runs, then the server stops it on its own.
             (ExecutionMode.SNAPSHOT_DDL, "CREATE_TABLE_AS", True, ["RUNNING", "STOPPED"]),
-            (ExecutionMode.STREAMING_QUERY, "SELECT", False, ["PENDING", "STOPPED"]),
+            (ExecutionMode.STREAMING_QUERY, "SELECT", False, ["STOPPING", "STOPPED"]),
             (ExecutionMode.STREAMING_DDL, "CREATE_TABLE_AS", True, ["STOPPING", "STOPPED"]),
         ],
     )

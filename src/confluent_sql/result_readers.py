@@ -42,7 +42,7 @@ from .exceptions import (
     StatementNotFoundError,
 )
 from .execution_mode import ExecutionMode
-from .statement import Op, Phase, Schema, Statement, raise_if_broken
+from .statement import Op, Phase, Schema, Statement, raise_if_broken, raise_if_pool_exhausted
 from .types import StrAnyDict, SupportedPythonTypes
 
 if TYPE_CHECKING:
@@ -289,17 +289,29 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
     _execution_mode: ExecutionMode
     """The execution mode for this reader (snapshot vs streaming)."""
 
+    _pending_ctx: Context
+    """`Cursor.execute()`'s deadline (its `timeout`), which bounds how long the statement may stay
+    PENDING. execute() returns as soon as a query has traits, often still PENDING (#357)."""
+
+    _awaiting_running: bool
+    """Whether the statement may still be PENDING, so an empty or not-ready answer is followed by
+    a status refresh. It turns False once a refresh shows any other phase."""
+
     def __init__(
         self,
         connection: Connection,
         statement: Statement,
         execution_mode: ExecutionMode,
         as_dict: bool = False,
+        *,
+        pending_ctx: Context = BACKGROUND,
     ):
         self._connection = connection
         self._statement = statement
         self._execution_mode = execution_mode
         self._as_dict = as_dict
+        self._pending_ctx = pending_ctx
+        self._awaiting_running = statement.phase is Phase.PENDING
 
         self._next_page = None
         self._fetch_next_page_called = False
@@ -654,11 +666,14 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
 
         Returns True if a page was served (perhaps empty), or False if the server answered that
         results aren't readable yet. Then the statement's status has been checked, and paging state
-        is untouched, so the next fetch asks for the same page again.
+        is untouched, so the next fetch asks for the same page again. An empty page is followed by
+        a status check too while the statement may still be PENDING.
 
         Raises:
-            OperationalError: If, on a "not ready" answer, the statement turns out to have failed,
-                stopped or been deleted (`StatementStoppedError`, `StatementDeletedError`).
+            OperationalError: If a status check finds the statement failed, stopped
+                (`StatementStoppedError`), deleted (`StatementDeletedError`), out of compute pool
+                (`ComputePoolExhaustedError`, after deleting it) or still PENDING past
+                execute()'s timeout.
         """
 
         if not self._statement.can_fetch_results(self._execution_mode):
@@ -702,7 +717,15 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
         self._next_page = next_page_link
 
         if len(results) == 0:
-            return True  # An empty page: nothing to process, but the fetch is accounted for
+            # An empty page: nothing to process, but the fetch is accounted for. A statement that
+            # may still be PENDING is checked on: the page was progress, so a slow check is only
+            # put off to the next empty page.
+            if self._awaiting_running:
+                try:
+                    self._raise_if_statement_broken(ctx)
+                except RequestTimeoutError as e:
+                    logger.info(f"Status check after an empty page timed out, will retry: {e}")
+            return True
 
         # Process each changelog row just fetched ...
 
@@ -740,20 +763,37 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
             )
 
     def _raise_if_statement_broken(self, ctx: Context) -> Statement:
-        """Fetch the statement's current status and raise if it failed, stopped or was deleted;
+        """Fetch the statement's current status and raise if it failed, stopped or was deleted,
+        or if it is still PENDING and either out of compute pool or past execute()'s timeout;
         return the status if not.
 
-        The reader's own `_statement` is the copy it was created with. A "not ready" answer is
-        the moment to look again: a statement failing at run time answers so even before its
-        status says FAILED, so a status that is still fine just means "ask again later".
+        The reader's own `_statement` is the copy it was created with, which it keeps. A "not
+        ready" answer is the moment to look again: a statement failing at run time answers so even
+        before its status says FAILED, so a status that is still fine just means "ask again
+        later". So is an empty page while the statement may still be PENDING, which is what
+        execute()'s own wait used to watch for.
         """
         statements = self._connection._statements
-        name = self._statement.name
+        statement = self._statement
+        name = statement.name
         try:
             current = statements.get(name, ctx=ctx)
         except StatementNotFoundError as e:
             raise StatementDeletedError(f"Statement '{name}' has been deleted", name) from e
         raise_if_broken(current, cause=lambda: statements.latest_exception_message(name, ctx=ctx))
+
+        def delete() -> None:
+            self._connection.delete_statement(name)
+            statement.set_deleted()  # the cursor's copy too: it is the same object
+
+        raise_if_pool_exhausted(current, delete=delete)
+
+        if current.phase is not Phase.PENDING:
+            self._awaiting_running = False
+        elif _expired(self._pending_ctx):
+            raise OperationalError(
+                f"Statement '{name}' was still PENDING when execute()'s timeout ran out"
+            )
         return current
 
 

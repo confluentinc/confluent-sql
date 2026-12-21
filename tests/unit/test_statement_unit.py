@@ -1092,33 +1092,16 @@ class TestStatementCanFetchResults:
     - Phases: PENDING, RUNNING, COMPLETED, FAILED, STOPPED
     """
 
-    @pytest.mark.parametrize("phase", ["PENDING"])
-    def test_snapshot_mode_bounded_non_append_only_not_ready(
-        self,
-        row_type_registry: RowTypeRegistry,
-        statement_response_factory: StatementResponseFactory,
-        phase: str,
-    ):
-        """In snapshot mode, a bounded non-append-only statement (e.g. an aggregation) isn't
-        ready while PENDING."""
-        statement_json = statement_response_factory(
-            phase=phase,
-            is_bounded=True,
-            is_append_only=False,
-        )
-        statement = Statement.from_response(row_type_registry, statement_json)
-        assert not statement.can_fetch_results(ExecutionMode.SNAPSHOT)
-
-    @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
+    @pytest.mark.parametrize("phase", ["PENDING", "RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_snapshot_mode_bounded_non_append_only_ready(
         self,
         row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
-        """In snapshot mode, a bounded non-append-only statement is ready from RUNNING on, like
-        an append-only one: the server decides what /results serves, and early pages are
-        correct (#357)."""
+        """In snapshot mode, a bounded non-append-only statement is ready from PENDING on (once
+        it has traits), like an append-only one: the server decides what /results serves, and
+        early pages are correct (#357)."""
         statement_json = statement_response_factory(
             phase=phase,
             is_bounded=True,
@@ -1127,23 +1110,7 @@ class TestStatementCanFetchResults:
         statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.SNAPSHOT)
 
-    @pytest.mark.parametrize("phase", ["PENDING"])
-    def test_snapshot_mode_bounded_append_only_not_ready(
-        self,
-        row_type_registry: RowTypeRegistry,
-        statement_response_factory: StatementResponseFactory,
-        phase: str,
-    ):
-        """In snapshot mode, bounded append-only queries are not ready until RUNNING."""
-        statement_json = statement_response_factory(
-            phase=phase,
-            is_bounded=True,
-            is_append_only=True,
-        )
-        statement = Statement.from_response(row_type_registry, statement_json)
-        assert not statement.can_fetch_results(ExecutionMode.SNAPSHOT)
-
-    @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
+    @pytest.mark.parametrize("phase", ["PENDING", "RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_snapshot_mode_bounded_append_only_ready(
         self,
         row_type_registry: RowTypeRegistry,
@@ -1151,9 +1118,10 @@ class TestStatementCanFetchResults:
         phase: str,
     ):
         """In snapshot mode, a bounded+append-only query (e.g. a plain projection) is ready
-        as soon as RUNNING rather than blocking until COMPLETED -- this is the #205 fix: the
-        server has stable results available well before terminal, and this readiness now
-        follows kind/trait logic identical to the streaming case."""
+        from PENDING on (once it has traits) rather than blocking until COMPLETED: the server
+        has stable results available well before terminal (#205), and the reader waits out any
+        "not ready" answers itself (#357). Readiness follows the same kind/trait logic as the
+        streaming case."""
         statement_json = statement_response_factory(
             phase=phase,
             is_bounded=True,
@@ -1279,31 +1247,14 @@ class TestStatementCanFetchResults:
         statement = Statement.from_response(row_type_registry, statement_json)
         assert not statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
-    @pytest.mark.parametrize("phase", ["PENDING"])
-    def test_streaming_query_bounded_non_append_only_not_ready(
-        self,
-        row_type_registry: RowTypeRegistry,
-        statement_response_factory: StatementResponseFactory,
-        phase: str,
-    ):
-        """In streaming mode, a bounded non-append-only query isn't ready while PENDING."""
-        statement_json = statement_response_factory(
-            phase=phase,
-            is_bounded=True,
-            is_append_only=False,
-            sql_kind="SELECT",
-        )
-        statement = Statement.from_response(row_type_registry, statement_json)
-        assert not statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
-
-    @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
+    @pytest.mark.parametrize("phase", ["PENDING", "RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_query_bounded_non_append_only_ready(
         self,
         row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
-        """In streaming mode, a bounded non-append-only query is ready from RUNNING on, so a
+        """In streaming mode, a bounded non-append-only query is ready from PENDING on, so a
         bounded aggregation can be followed with changelog_compressor() while it runs (#357)."""
         statement_json = statement_response_factory(
             phase=phase,
@@ -1314,30 +1265,14 @@ class TestStatementCanFetchResults:
         statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
 
-    @pytest.mark.parametrize("phase", ["PENDING"])
-    def test_streaming_query_bounded_append_only_not_ready(
-        self,
-        row_type_registry: RowTypeRegistry,
-        statement_response_factory: StatementResponseFactory,
-        phase: str,
-    ):
-        """In streaming mode, bounded append-only queries are not ready until RUNNING."""
-        statement_json = statement_response_factory(
-            phase=phase,
-            is_bounded=True,
-            is_append_only=True,
-        )
-        statement = Statement.from_response(row_type_registry, statement_json)
-        assert not statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
-
-    @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
+    @pytest.mark.parametrize("phase", ["PENDING", "RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_query_bounded_append_only_ready(
         self,
         row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
-        """In streaming mode, bounded append-only queries are ready when RUNNING or terminal."""
+        """In streaming mode, bounded append-only queries are ready from PENDING on."""
         statement_json = statement_response_factory(
             phase=phase,
             is_bounded=True,
@@ -1346,30 +1281,14 @@ class TestStatementCanFetchResults:
         statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
 
-    @pytest.mark.parametrize("phase", ["PENDING"])
-    def test_streaming_query_unbounded_not_ready(
-        self,
-        row_type_registry: RowTypeRegistry,
-        statement_response_factory: StatementResponseFactory,
-        phase: str,
-    ):
-        """In streaming mode, unbounded queries are not ready until RUNNING."""
-        statement_json = statement_response_factory(
-            phase=phase,
-            is_bounded=False,
-            is_append_only=True,
-        )
-        statement = Statement.from_response(row_type_registry, statement_json)
-        assert not statement.can_fetch_results(ExecutionMode.STREAMING_QUERY)
-
-    @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
+    @pytest.mark.parametrize("phase", ["PENDING", "RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_query_unbounded_ready(
         self,
         row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
-        """In streaming mode, unbounded queries are ready when RUNNING or terminal."""
+        """In streaming mode, unbounded queries are ready from PENDING on."""
         statement_json = statement_response_factory(
             phase=phase,
             is_bounded=False,
@@ -1441,31 +1360,14 @@ class TestStatementCanFetchResults:
         statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
-    @pytest.mark.parametrize("phase", ["PENDING"])
-    def test_streaming_ddl_bounded_non_append_only_not_ready(
-        self,
-        row_type_registry: RowTypeRegistry,
-        statement_response_factory: StatementResponseFactory,
-        phase: str,
-    ):
-        """In streaming DDL mode, a bounded non-append-only query isn't ready while PENDING."""
-        statement_json = statement_response_factory(
-            phase=phase,
-            is_bounded=True,
-            is_append_only=False,
-            sql_kind="SELECT",
-        )
-        statement = Statement.from_response(row_type_registry, statement_json)
-        assert not statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
-
-    @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
+    @pytest.mark.parametrize("phase", ["PENDING", "RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_ddl_bounded_non_append_only_ready(
         self,
         row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
-        """In streaming DDL mode, a bounded non-append-only query is ready from RUNNING (#357)."""
+        """In streaming DDL mode, a bounded non-append-only query is ready from PENDING (#357)."""
         statement_json = statement_response_factory(
             phase=phase,
             is_bounded=True,
@@ -1475,30 +1377,14 @@ class TestStatementCanFetchResults:
         statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
 
-    @pytest.mark.parametrize("phase", ["PENDING"])
-    def test_streaming_ddl_unbounded_not_ready(
-        self,
-        row_type_registry: RowTypeRegistry,
-        statement_response_factory: StatementResponseFactory,
-        phase: str,
-    ):
-        """In streaming DDL mode, unbounded queries are not ready until RUNNING."""
-        statement_json = statement_response_factory(
-            phase=phase,
-            is_bounded=False,
-            is_append_only=True,
-        )
-        statement = Statement.from_response(row_type_registry, statement_json)
-        assert not statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
-
-    @pytest.mark.parametrize("phase", ["RUNNING", "COMPLETED", "STOPPED", "FAILED"])
+    @pytest.mark.parametrize("phase", ["PENDING", "RUNNING", "COMPLETED", "STOPPED", "FAILED"])
     def test_streaming_ddl_unbounded_ready(
         self,
         row_type_registry: RowTypeRegistry,
         statement_response_factory: StatementResponseFactory,
         phase: str,
     ):
-        """In streaming DDL mode, unbounded queries are ready when RUNNING or terminal."""
+        """In streaming DDL mode, unbounded queries are ready from PENDING on."""
         statement_json = statement_response_factory(
             phase=phase,
             is_bounded=False,
@@ -1506,6 +1392,25 @@ class TestStatementCanFetchResults:
         )
         statement = Statement.from_response(row_type_registry, statement_json)
         assert statement.can_fetch_results(ExecutionMode.STREAMING_DDL)
+
+    @pytest.mark.parametrize("phase", ["STOPPING", "DELETING", "DEGRADED"])
+    @pytest.mark.parametrize(
+        "execution_mode", [ExecutionMode.SNAPSHOT, ExecutionMode.STREAMING_QUERY]
+    )
+    def test_query_winding_down_or_degraded_not_ready(
+        self,
+        row_type_registry: RowTypeRegistry,
+        statement_response_factory: StatementResponseFactory,
+        execution_mode: ExecutionMode,
+        phase: str,
+    ):
+        """A query is ready while PENDING or RUNNING, not while it stops, is being deleted or is
+        DEGRADED: execute() keeps waiting, and sees the settled (or broken) state instead."""
+        statement_json = statement_response_factory(
+            phase=phase, is_bounded=True, is_append_only=True, sql_kind="SELECT"
+        )
+        statement = Statement.from_response(row_type_registry, statement_json)
+        assert not statement.can_fetch_results(execution_mode)
 
     @pytest.mark.parametrize(
         "execution_mode",
@@ -1517,9 +1422,10 @@ class TestStatementCanFetchResults:
         statement_response_factory: StatementResponseFactory,
         execution_mode: ExecutionMode,
     ):
-        """A freshly-submitted PENDING statement has no traits yet (see #194) -- it must be
-        reported as not-yet-ready rather than raising while probing trait-dependent properties
-        like is_pure_ddl."""
+        """A freshly-submitted PENDING statement has no traits yet (see #194; the submit
+        response, while status GETs carry them from the first) -- it must be reported as
+        not-yet-ready rather than raising while probing trait-dependent properties like
+        is_pure_ddl."""
         response = statement_response_factory(phase="PENDING")
         response["status"]["traits"] = None
 

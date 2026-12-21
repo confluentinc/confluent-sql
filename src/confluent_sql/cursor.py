@@ -30,7 +30,6 @@ else:
 from .changelog_compressor import ChangelogCompressor, create_changelog_compressor
 from .context import BACKGROUND, Context
 from .exceptions import (
-    ComputePoolExhaustedError,
     InterfaceError,
     OperationalError,
     ProgrammingError,
@@ -46,7 +45,7 @@ from .result_readers import (
     ResultTupleOrDict,
     StatementResultTuple,
 )
-from .statement import Statement, StatementWarning, raise_if_broken
+from .statement import Statement, StatementWarning, raise_if_broken, raise_if_pool_exhausted
 from .statement_properties import Property, StatementProperties, validate_properties_dict
 from .types import PropertiesDict, StrAnyDict, convert_statement_parameters
 
@@ -253,8 +252,13 @@ class Cursor(Generic[RowT_co]):
         Args:
             statement_text: The SQL statement to execute
             parameters: Parameters for the SQL statement (optional)
-            timeout: Maximum time to wait for statement completion (snapshot) or initialization
-                    (streaming) in seconds (default: 3000)
+            timeout: Maximum seconds to wait for the statement to be ready (default: 3000).
+                    A query is ready as soon as the server has accepted it, often while still
+                    PENDING (#357), so this also bounds how long the statement may stay PENDING:
+                    the fetches that follow keep checking its status meanwhile, and raise
+                    `OperationalError` once the timeout runs out, or if the statement fails or
+                    its compute pool is exhausted. A snapshot write or DDL statement waits for
+                    completion; a streaming one, for RUNNING.
             statement_name: Optional name for the statement (defaults to DB-API UUID
                             if not provided)
             statement_labels: Optional list of labels for the statement. Labels can be used to
@@ -806,7 +810,8 @@ class Cursor(Generic[RowT_co]):
 
     def _wait_for_statement_ready(self, timeout: int) -> None:
         """
-        Wait for self._statement to be ready (not in PENDING status).
+        Wait for self._statement to be ready: `Statement.can_fetch_results()`, which a query is
+        once its status carries traits, PENDING or not (#357).
         Uses exponential backoff with jitter to prevent thundering herd problems.
 
         Reassigns to self._statement with updated status on each poll.
@@ -837,7 +842,9 @@ class Cursor(Generic[RowT_co]):
         Reassigns self._statement with the latest server state, raises if the statement is broken
         (failed/degraded/pool-exhausted), and on readiness installs the appropriate result reader
         before returning True. Returns False if the statement is not yet ready to fetch from.
-        `ctx` is the readiness wait's `Context`, which bounds the request.
+        `ctx` is the readiness wait's `Context`, which bounds the request. A query is ready while
+        still PENDING (#357), so the reader is handed `ctx` too: execute()'s deadline goes on
+        bounding how long the statement may stay PENDING.
         """
         if self._statement is None:
             raise InterfaceError(
@@ -862,6 +869,7 @@ class Cursor(Generic[RowT_co]):
                 self._statement,
                 self._execution_mode,
                 as_dict=self._results_as_dicts,
+                pending_ctx=ctx,
             )
         else:
             # Non-append-only statements return pairs of the changelog operation and the
@@ -871,6 +879,7 @@ class Cursor(Generic[RowT_co]):
                 self._statement,
                 self._execution_mode,
                 as_dict=self._results_as_dicts,
+                pending_ctx=ctx,
             )
         return True
 
@@ -897,30 +906,9 @@ class Cursor(Generic[RowT_co]):
             statement, cause=lambda: statements.latest_exception_message(statement.name, ctx=ctx)
         )
 
-        # If was submitted to an overloaded compute pool, then at this
-        # time we choose to both _delete_ the statement and raise a specific
+        # Submitted to an overloaded compute pool: delete the statement, and raise a specific
         # exception.
-        if statement.is_pool_exhausted:
-            statement_deleted = False
-            try:
-                self.delete_statement()
-                statement_deleted = True
-            except Exception as e:
-                logger.error(f"Error deleting pool-exhausted statement {statement.name}: {e}")
-
-            # Build message based on whether deletion succeeded
-            if statement_deleted:
-                deletion_msg = "The statement has been deleted."
-            else:
-                deletion_msg = "The statement could not be deleted and may need manual cleanup."
-
-            # Subclass of OperationalError....
-            raise ComputePoolExhaustedError(
-                f"Statement '{statement.name}' was not accepted for execution due to compute"
-                f" pool exhaustion. {deletion_msg} Please retry your query.",
-                statement_name=statement.name,
-                statement_deleted=statement_deleted,
-            )
+        raise_if_pool_exhausted(statement, delete=self.delete_statement)
 
     def _submit_statement(
         self,
