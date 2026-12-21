@@ -223,7 +223,7 @@ class TestSendPolicy:
     def test_policy_wraps_each_attempt(self) -> None:
         calls = []
 
-        def policy(do_request):
+        def policy(do_request, _ctx):
             calls.append(1)
             return do_request()
 
@@ -233,8 +233,23 @@ class TestSendPolicy:
 
         assert len(calls) == server.call_count == 2
 
+    def test_policy_is_handed_the_requests_context(self) -> None:
+        """So a request can refuse an interactive reauthentication (Context.interactive_reauth)."""
+        seen = []
+
+        def policy(do_request, ctx):
+            seen.append(ctx)
+            return do_request()
+
+        client, _server = make_client(200, send_policy=policy)
+        ctx = BACKGROUND.with_timeout(5.0).without_interactive_reauth()
+
+        client.request(URL, ctx=ctx)
+
+        assert seen == [ctx]
+
     def test_reauthentication_required_is_not_swallowed_or_retried(self) -> None:
-        def policy(do_request):
+        def policy(do_request, _ctx):
             raise ReauthenticationRequired(
                 "session expired", ReauthenticationReason.REFRESH_REJECTED
             )
@@ -676,7 +691,7 @@ class TestPerAttemptTimeoutClamp:
         now = [1000.0]
         mocker.patch("confluent_sql.context.time.monotonic", lambda: now[0])
 
-        def policy(do_request):
+        def policy(do_request, _ctx):
             do_request()
             now[0] += 1.5  # e.g. a reauthentication that took a while
             return do_request()

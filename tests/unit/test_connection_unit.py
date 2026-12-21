@@ -2978,7 +2978,9 @@ class TestExecuteDdlHelpers:
             Connection.execute_snapshot_ddl(mock_conn, "CREATE TABLE bad AS SELECT 1 AS n")
 
         assert exc_info.value.phase == Phase.STOPPED
-        mock_conn.delete_statement.assert_called_once_with(exc_info.value.statement_name)  # type: ignore
+        mock_conn._statements.delete.assert_called_once()  # type: ignore
+        deleted = mock_conn._statements.delete.call_args.args[0]  # type: ignore
+        assert deleted.name == exc_info.value.statement_name
 
 
 class TestDryRunStatement:

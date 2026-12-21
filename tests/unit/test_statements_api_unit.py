@@ -331,6 +331,13 @@ class TestDelete:
 
         assert (request.last["url"], request.last["method"]) == ("/statements/s1", "DELETE")
 
+    def test_forwards_the_callers_context(self):
+        request = FakeRequester(_response(202))
+        ctx = BACKGROUND.without_interactive_reauth()
+        _api(request).delete("s1", ctx=ctx)
+
+        assert request.last["ctx"] is ctx
+
     def test_404_is_success(self):
         _api(FakeRequester(_response(404))).delete("already-gone")
 

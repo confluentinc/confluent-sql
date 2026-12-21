@@ -383,12 +383,13 @@ class StatementsApi:
 
     # --- Delete and stop
 
-    def delete(self, statement: str | Statement) -> None:
+    def delete(self, statement: str | Statement, *, ctx: Context = BACKGROUND) -> None:
         """Delete a statement by name or `Statement`, stopping it first if it is running.
 
         A `Statement` already known to be deleted is ignored without contacting the server, and a
         statement the server no longer has (404) is likewise success. A passed `Statement` is
-        marked deleted afterwards, for a caller still holding the reference.
+        marked deleted afterwards, for a caller still holding the reference. `ctx` bounds the
+        request (`Cursor.close()` passes one refusing an interactive OAuth login).
 
         Raises:
             TypeError: If `statement` is neither a string nor a `Statement`.
@@ -401,7 +402,7 @@ class StatementsApi:
 
         logger.info(f"Deleting statement {name}")
         response = self._request(
-            f"{self._STATEMENTS_PATH}/{name}", method="DELETE", raise_for_status=False
+            f"{self._STATEMENTS_PATH}/{name}", method="DELETE", raise_for_status=False, ctx=ctx
         )
         if response.status_code == 404:
             # The statement is already gone, so there is nothing to delete.
