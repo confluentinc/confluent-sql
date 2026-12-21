@@ -5,7 +5,12 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 
-from .exceptions import InterfaceError, OperationalError, StatementStoppedError
+from .exceptions import (
+    ComputePoolExhaustedError,
+    InterfaceError,
+    OperationalError,
+    StatementStoppedError,
+)
 from .execution_mode import ExecutionMode
 from .statement_properties import Property
 from .types import (
@@ -296,10 +301,14 @@ class Statement:
         the statement's characteristics and the execution mode in which it was submitted.
 
         Readiness is kind/trait-based (is_pure_ddl, schema) and applies identically to snapshot
-        and streaming statements. A query with a result schema is ready at RUNNING, whether or
-        not it is bounded or append-only: the server decides what /results serves (#357). A
-        bounded changelog used to be held back until terminal, on a guess from #205 that live
-        probes didn't bear out; follow one to its final state with changelog_compressor().
+        and streaming statements. A query with a result schema is ready as soon as it has traits,
+        while still PENDING or RUNNING, whether or not it is bounded or append-only: the server
+        decides what /results serves, its early pages are correct, and the result readers wait
+        out a "not ready" answer and keep checking the statement's status while it is PENDING
+        (#357). Status responses carry traits from the first poll after submission, so
+        `Cursor.execute()` returns about as soon as the statement is accepted. A bounded
+        changelog used to be held back until terminal, on a guess from #205 that live probes
+        didn't bear out; follow one to its final state with changelog_compressor().
 
         The one exception is any statement with no result schema at all -- CTAS, INSERT INTO,
         and any other kind that produces no rows: is_bounded can't be trusted to tell a finite
@@ -339,10 +348,12 @@ class Statement:
             # perpetual one for these, so execution_mode is the tiebreaker instead.
             return not execution_mode.is_snapshot and self.phase == Phase.RUNNING
 
-        # Any query with a result schema is ready at RUNNING, bounded or not, append-only or
-        # not: the server decides what /results serves, and its early pages are correct (#357).
-        # A changelog is followed to its final state with changelog_compressor().
-        return self.phase == Phase.RUNNING
+        # Any query with a result schema is ready while PENDING or RUNNING, bounded or not,
+        # append-only or not: the server decides what /results serves, and its early pages are
+        # correct (#357). The reader waits out "not ready" answers and watches a PENDING
+        # statement's status. A changelog is followed to its final state with
+        # changelog_compressor().
+        return self.phase in (Phase.PENDING, Phase.RUNNING)
 
     @property
     def is_failed(self) -> bool:
@@ -758,7 +769,8 @@ def raise_if_broken(statement: Statement, cause: Callable[[], str | None] | None
 
     `cause` is asked only for a FAILED statement: the latest message from its `/exceptions` list,
     which names a run-time failure's cause where the status detail only paraphrases it (None when
-    there's none). Compute pool exhaustion is the cursor's own check: it deletes the statement.
+    there's none). Compute pool exhaustion is `raise_if_pool_exhausted`'s, since it deletes the
+    statement.
 
     Raises:
         OperationalError: If the statement failed or is degraded.
@@ -787,3 +799,32 @@ def raise_if_broken(statement: Statement, cause: Callable[[], str | None] | None
             statement=statement,
             phase=statement.phase,
         )
+
+
+def raise_if_pool_exhausted(statement: Statement, delete: Callable[[], None]) -> None:
+    """Raise `ComputePoolExhaustedError` if `statement` is PENDING for want of compute pool
+    resources, first calling `delete()` to delete it (a failure to is logged, and reported in the
+    error); return if not. Shared by the cursor's readiness wait and the result readers, which
+    watch a statement that is still PENDING once execute() has returned (#357).
+    """
+    if not statement.is_pool_exhausted:
+        return
+
+    statement_deleted = False
+    try:
+        delete()
+        statement_deleted = True
+    except Exception as e:
+        logger.error(f"Error deleting pool-exhausted statement {statement.name}: {e}")
+
+    if statement_deleted:
+        deletion_msg = "The statement has been deleted."
+    else:
+        deletion_msg = "The statement could not be deleted and may need manual cleanup."
+
+    raise ComputePoolExhaustedError(
+        f"Statement '{statement.name}' was not accepted for execution due to compute"
+        f" pool exhaustion. {deletion_msg} Please retry your query.",
+        statement_name=statement.name,
+        statement_deleted=statement_deleted,
+    )
