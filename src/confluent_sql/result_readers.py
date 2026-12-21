@@ -82,7 +82,8 @@ class FetchMetrics:
     fetches."""
 
     fetch_request_secs: float = 0.0
-    """Total elapsed seconds spent on results fetch operations (excluding any pauses)."""
+    """Total elapsed seconds spent on results fetch requests, "not ready" answers included
+    (excluding any pauses)."""
 
     paused_times: int = 0
     """Number of times the reader paused before fetching the next page of results."""
@@ -110,9 +111,10 @@ class FetchMetrics:
         self._before_fetch_timestamp = time.monotonic()
 
     def record_not_ready(self) -> None:
-        """Call when a fetch was answered "not ready yet" instead of with a page."""
+        """Call when a fetch was answered "not ready yet" instead of with a page. The request's
+        time still counts toward `fetch_request_secs`."""
+        self._record_request_time()
         self.not_ready_fetches += 1
-        self._before_fetch_timestamp = None
 
     def record_fetch_completion(self, rows_fetched: int) -> None:
         """Call after completing a fetch operation to update metrics.
@@ -120,16 +122,19 @@ class FetchMetrics:
         Args:
             rows_fetched: The number of changelog rows fetched in the completed operation.
         """
-        if self._before_fetch_timestamp is None:
-            raise InterfaceError(
-                "prep_for_fetch() must be called before recording fetch completion."
-            )  # pragma: no cover
-        elapsed_secs = time.monotonic() - self._before_fetch_timestamp
-        self.fetch_request_secs += elapsed_secs
+        self._record_request_time()
         self.total_changelog_rows_fetched += rows_fetched
         self.total_page_fetches += 1
         if rows_fetched == 0:
             self.empty_page_fetches += 1
+
+    def _record_request_time(self) -> None:
+        """Add the time since `prep_for_fetch()` to `fetch_request_secs`."""
+        if self._before_fetch_timestamp is None:
+            raise InterfaceError(
+                "prep_for_fetch() must be called before recording a fetch's outcome."
+            )  # pragma: no cover
+        self.fetch_request_secs += time.monotonic() - self._before_fetch_timestamp
         self._before_fetch_timestamp = None
 
 

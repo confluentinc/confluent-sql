@@ -858,3 +858,21 @@ class TestNotReadyResults(_PageReplayingReaders):
         assert reader.fetchall() == [(1, "n1", 100)]
         assert reader.metrics.not_ready_fetches == 2
         assert reader.metrics.total_page_fetches == 1
+
+    def test_not_ready_requests_count_toward_fetch_request_time(
+        self, mock_connection, mock_statement_with_schema, status, fake_clock
+    ):
+        reader = self._reader(mock_connection, mock_statement_with_schema, ExecutionMode.SNAPSHOT)
+        answers = iter([(self._not_ready(), 2.0), (self._not_ready(), 3.0), (self._rows(1), 0.5)])
+
+        def fetch(*_args, ctx):
+            answer, secs = next(answers)
+            fake_clock[0] += secs
+            if isinstance(answer, ResultsNotReadyError):
+                raise answer
+            return answer, None
+
+        mock_connection._get_statement_results.side_effect = fetch
+
+        assert reader.fetchall() == [(1, "n1", 100)]
+        assert reader.metrics.fetch_request_secs == pytest.approx(5.5)
