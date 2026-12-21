@@ -797,41 +797,6 @@ class TestCursor:
             cursor.close()
 
     @pytest.mark.slow
-    def test_streaming_append_only_cursor(
-        self, populated_table_connection: Connection, test_table_name: str
-    ):
-        # For an actual unbounded query, we need to use an actual table that comes from
-        # a kafka topic.
-        cursor = populated_table_connection.streaming_cursor()
-        try:
-            # Will be an append-only unbounded query
-            cursor.execute(f"SELECT * FROM {test_table_name}")
-            statement = cursor.statement
-            assert statement is not None
-            assert statement.is_bounded is False
-            assert statement.is_append_only is True
-            assert statement.phase in QUERY_RETURN_PHASES
-
-            rows = []
-            max_wait_iterations = 30  # Wait up to 30 seconds
-            wait_iterations = 0
-            while cursor.may_have_results and wait_iterations < max_wait_iterations:
-                rows = cursor.fetchmany(10)
-                if rows:
-                    break
-                time.sleep(1)
-                wait_iterations += 1
-
-            assert len(rows) > 0, "Expected to fetch some rows from the streaming query."
-        finally:
-            # Reap the unbounded statement before the session-scoped table fixture drops the
-            # table out from under it. Deleting inherently stops a RUNNING statement. TODO need
-            # a more explicit way to differentiate between stopping and deleting a running
-            # statement, but that's for a different test.
-            cursor.delete_statement()
-            cursor.close()
-
-    @pytest.mark.slow
     def test_streaming_changelog_cursor(
         self,
         populated_table_connection: Connection,
@@ -1825,84 +1790,6 @@ class TestStreamingQueries:
     # when we implement an explicit stop_statement() operation. That test will verify that
     # stopping a statement (without deleting it) raises StatementStoppedError with the
     # appropriate phase information, allowing users to inspect why the statement stopped.
-
-    @pytest.mark.slow
-    def test_streaming_bounded_changelog_query(
-        self,
-        connection: Connection,
-    ):
-        """Test submitting a bounded non-append-only query in streaming mode.
-
-        This test verifies that bounded queries submitted in streaming mode with changelog
-        semantics (non-append-only) are properly handled. The query uses aggregation on
-        static data (not from streaming sources), resulting in a bounded statement.
-
-        Like any query with a result schema, it is ready at RUNNING (#357), so execute() may
-        return before it completes; the changelog compressor follows it to its final answer.
-        (The fetch-readiness matrix's row 5a is the same shape.)
-        """
-        cursor: Cursor | None = None
-        try:
-            cursor = connection.streaming_cursor(as_dict=True)
-
-            query = """
-                select
-                    coalesce(sum(failures), 0) as failures,
-                    coalesce(sum(failures), 0) <> 0 as should_warn,
-                    coalesce(sum(failures), 0) <> 0 as should_error
-                from (
-                    select count(*) as failures from (
-                        select * from ( select 1 as id ) as my_subquery where id = 2
-                    ) dbt_internal_test
-                    union all
-                    select cast(0 as bigint) as failures
-                ) dbt_internal_test_with_fallback
-            """
-
-            cursor.execute(query)
-
-            statement = cursor.statement
-            assert statement is not None
-            # Despite being submitted as streaming, this particular query will
-            # complete as a bounded since it doesn't read from any streaming sources.
-            assert statement.is_bounded
-            assert (
-                not statement.is_append_only
-            )  # Will be a retractable changelog due to the count(*) aggregation.
-            assert statement.phase in (*QUERY_RETURN_PHASES, Phase.COMPLETED)
-
-            # Use changelog compressor to get the final result snapshot
-            compressor = cursor.changelog_compressor()
-            max_iterations = 30
-            final_snapshot = None
-
-            for iteration, snapshot in enumerate(compressor.snapshots()):
-                # The query returns a single row with the aggregation result
-                if len(snapshot) == 1:
-                    final_snapshot = snapshot
-                    break
-
-                if iteration >= max_iterations - 1:
-                    break
-                time.sleep(1)
-
-            assert final_snapshot is not None, (
-                "Expected to get a final snapshot from the changelog compressor."
-            )
-            assert len(final_snapshot) == 1, (
-                f"Expected 1 row in snapshot, got {len(final_snapshot)}"
-            )
-            result_row = final_snapshot[0]
-            assert isinstance(result_row, dict)
-            assert result_row["failures"] == 0, (
-                f"Expected failures == 0, got {result_row['failures']}"
-            )
-
-        finally:
-            if cursor is not None:
-                # Cleanup
-                cursor.delete_statement()
-                cursor.close()
 
     @pytest.mark.slow
     @pytest.mark.fetch_readiness

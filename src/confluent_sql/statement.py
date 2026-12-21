@@ -295,30 +295,23 @@ class Statement:
         return self._possible_traits().is_bounded
 
     def can_fetch_results(self, execution_mode: ExecutionMode) -> bool:
-        """Check if results can be fetched from this statement based on execution mode.
+        """Whether results can be read from this statement (or, for a statement with no rows,
+        whether it has settled enough to be used), given the execution mode it was submitted in.
+        `Cursor.execute()` waits for this.
 
-        This method encapsulates all the complex readiness logic that depends on both
-        the statement's characteristics and the execution mode in which it was submitted.
-
-        Readiness is kind/trait-based (is_pure_ddl, schema) and applies identically to snapshot
-        and streaming statements. A query with a result schema is ready as soon as it has traits,
-        while still PENDING or RUNNING, whether or not it is bounded or append-only: the server
-        decides what /results serves, its early pages are correct, and the result readers wait
-        out a "not ready" answer and keep checking the statement's status while it is PENDING
-        (#357). Status responses carry traits from the first poll after submission, so
-        `Cursor.execute()` returns about as soon as the statement is accepted. A bounded
-        changelog used to be held back until terminal, on a guess from #205 that live probes
-        didn't bear out; follow one to its final state with changelog_compressor().
-
-        The one exception is any statement with no result schema at all -- CTAS, INSERT INTO,
-        and any other kind that produces no rows: is_bounded can't be trusted to tell a finite
-        job from a perpetual one here (FSE-1021 -- streaming CTAS is reported bounded even
-        though it's a perpetual background job; a plain INSERT is bounded and finite but reports
-        the same append-only/bounded traits a ready-at-RUNNING SELECT would), so execution_mode
-        remains the tiebreaker for schema-less statements specifically -- a snapshot CTAS/INSERT
-        is a genuinely bounded, one-shot job that must reach terminal before its
-        write/population is guaranteed to have landed, while its streaming counterpart runs
-        forever and must be reported ready once RUNNING or callers would hang.
+        - A terminal statement is ready.
+        - Without traits it isn't: the submit response has none (#194), though status polls
+          carry them from the first.
+        - Pure DDL waits for terminal: the object it creates or changes isn't usable until then.
+        - A statement with no schema (CTAS, INSERT INTO, ...) decides by execution mode, because
+          its traits can't tell a finite job from a perpetual one (FSE-1021): a snapshot one
+          waits for terminal, so its write has landed; a streaming one runs forever, so it is
+          ready at RUNNING.
+        - A query is ready while PENDING or RUNNING, bounded or not, append-only or not (#357).
+          The server decides when `/results` has rows, and the result readers wait out its "not
+          ready" answers and watch a PENDING statement for failure, pool exhaustion and
+          `execute()`'s timeout. Follow a changelog to its final state with
+          `changelog_compressor()`.
 
         Args:
             execution_mode: The execution mode (snapshot or streaming) the statement was
@@ -331,28 +324,16 @@ class Statement:
         if self.phase.is_terminal:
             return True
 
-        # Traits aren't sent on the initial PENDING response (see #194) -- without them, the
-        # trait-dependent checks below (is_pure_ddl, schema) can't run yet, and a non-terminal
-        # statement with no traits can't be ready to fetch results anyway.
+        # Without traits (the submit response, #194), the checks below can't run.
         if self.traits is None:
             return False
 
         if self.is_pure_ddl:
-            # Pure DDL must complete fully before the created/modified objects
-            # are ready for use. Since we already checked is_terminal above, return False.
-            return False
+            return False  # not terminal (checked above)
 
         if self.schema is None:
-            # No result set to fetch (CTAS, INSERT INTO, or any other kind with no rows):
-            # is_bounded/is_append_only can't be trusted to distinguish a finite job from a
-            # perpetual one for these, so execution_mode is the tiebreaker instead.
             return not execution_mode.is_snapshot and self.phase == Phase.RUNNING
 
-        # Any query with a result schema is ready while PENDING or RUNNING, bounded or not,
-        # append-only or not: the server decides what /results serves, and its early pages are
-        # correct (#357). The reader waits out "not ready" answers and watches a PENDING
-        # statement's status. A changelog is followed to its final state with
-        # changelog_compressor().
         return self.phase in (Phase.PENDING, Phase.RUNNING)
 
     @property
