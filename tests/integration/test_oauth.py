@@ -22,20 +22,29 @@ fight over it and open several browsers at once):
     RUN_OAUTH_TESTS=1 uv run pytest -n0 -m "oauth and integration"
 """
 
+import dataclasses
+import logging
 import os
 import uuid
 from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
+import confluent_sql.credentials
 from confluent_sql import (
     Connection,
     ConnectorNotFoundError,
+    OperationalError,
     TableflowTopicNotFoundError,
     connect,
     oauth_discard_login,
 )
+from confluent_sql.oauth.holder import ProcessOAuthHolder
+from confluent_sql.oauth.provider import CCloudOAuth
+from confluent_sql.polling import poll_until
+from confluent_sql.statement import Phase
 
 pytestmark = pytest.mark.oauth
 
@@ -112,3 +121,59 @@ class TestOauth:
     def test_artifact_route_authenticated(self, oauth_connection: Connection):
         """Listing artifacts (cloud/artifact control-plane client) succeeds, empty or not."""
         assert isinstance(oauth_connection.get_artifacts_api().list(), list)
+
+    @pytest.mark.integration_with_mocks
+    def test_close_never_waits_on_a_login(self, oauth_connection: Connection, monkeypatch, caplog):
+        """close() refreshes an unsettled statement before deciding whether to delete it, and
+        that refresh must not pop a browser from a `with` exit or a `finally` (#373). Expire the
+        real session, so the refresh hits the absolute-expiry wall under `reauth="auto"`: close()
+        logs the failure and returns without reauthenticating, leaving the statement alone. The
+        live session is then put back, so the rest of the module keeps its one login."""
+        provider = ProcessOAuthHolder.instance()._provider
+        assert isinstance(provider, CCloudOAuth)
+
+        def no_login(**_kwargs):
+            # pytest.fail raises a BaseException, so close()'s `except Exception` can't eat it.
+            pytest.fail("close() tried an interactive reauthentication")
+
+        monkeypatch.setattr(confluent_sql.credentials, "oauth_reauthenticate", no_login)
+
+        cursor = oauth_connection.cursor()
+        cursor.execute("SELECT 1 AS test_value_1")
+        name = cursor.statement.name
+        try:
+            assert cursor.fetchall() == [(1,)]
+            poll_until(
+                lambda _ctx: oauth_connection.get_statement(name).phase is Phase.COMPLETED or None,
+                timeout=60,
+                on_timeout=lambda: OperationalError(f"Statement {name} not COMPLETED in 60s"),
+            )
+            # As in test_cursor's close test: make the cursor's copy unsettled, so close() must
+            # ask the server (rather than delete the COMPLETED statement without asking).
+            cursor.statement._phase = Phase.RUNNING
+
+            live = provider.token_set
+            assert live is not None
+            past = datetime.now(UTC) - timedelta(minutes=1)
+            with provider._token_lock:
+                provider._token_set = dataclasses.replace(
+                    live,
+                    refresh_token_expires_at=past,
+                    cp_token_expires_at=past,
+                    dp_token_expires_at=past,
+                )
+            try:
+                with caplog.at_level(logging.WARNING, logger="confluent_sql.cursor"):
+                    cursor.close()
+            finally:
+                with provider._token_lock:
+                    provider._token_set = live
+                    provider._failure = None  # hitting the wall latched it
+
+            assert f"Could not refresh statement {name} during close" in caplog.text
+            assert not cursor.statement.is_deleted
+            # The refresh really failed rather than quietly succeeding: the COMPLETED statement
+            # close() would otherwise have deleted is still on the server.
+            assert oauth_connection.get_statement(name).phase is Phase.COMPLETED
+        finally:
+            oauth_connection.delete_statement(name)
