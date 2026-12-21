@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 
-from .exceptions import InterfaceError, OperationalError
+from .exceptions import InterfaceError, OperationalError, StatementStoppedError
 from .execution_mode import ExecutionMode
 from .statement_properties import Property
 from .types import (
@@ -749,4 +749,41 @@ class Traits:
             schema=schema,
             sql_kind=data["sql_kind"],
             upsert_columns=data.get("upsert_columns"),
+        )
+
+
+def raise_if_broken(statement: Statement, cause: Callable[[], str | None] | None = None) -> None:
+    """Raise if `statement` failed, is degraded or stopped; return if not. Shared by the cursor's
+    readiness wait and the result readers, so a broken statement reads the same either way.
+
+    `cause` is asked only for a FAILED statement: the latest message from its `/exceptions` list,
+    which names a run-time failure's cause where the status detail only paraphrases it (None when
+    there's none). Compute pool exhaustion is the cursor's own check: it deletes the statement.
+
+    Raises:
+        OperationalError: If the statement failed or is degraded.
+        StatementStoppedError: If the statement is stopped (a subclass of OperationalError).
+    """
+    detail = statement.status.get("detail", "")
+    if statement.is_failed:
+        reason = cause() if cause is not None else None
+        suffix = f" Cause: {reason}" if reason else ""
+        raise OperationalError(f"Statement '{statement.name}' failed: {detail}{suffix}")
+
+    # If the statement is degraded (unbounded and in a bad state), hmm.
+    # For now, treat it as an error.
+    if statement.is_degraded:
+        raise OperationalError(f"Statement '{statement.name}' is in DEGRADED state: {detail}")
+
+    # STOPPED is meant for a requested stop (Console, REST call, or another thread). But a
+    # Confluent Cloud bug (FCP-5061) reports a snapshot statement that fails at run time as
+    # STOPPED instead of FAILED, with the detail "This statement was stopped manually." That
+    # detail is wrong then, but it's the best we can pass on until FCP-5061 is fixed. Either
+    # way the statement stopped before it was ready, so it didn't succeed.
+    if statement.is_stopped:
+        raise StatementStoppedError(
+            f"Statement '{statement.name}' stopped before it was ready: {detail}",
+            statement_name=statement.name,
+            statement=statement,
+            phase=statement.phase,
         )

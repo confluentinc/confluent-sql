@@ -13,9 +13,11 @@ from confluent_sql import (
     Cursor,
     ExecutionMode,
     InterfaceError,
+    ResultsNotReadyError,
     ScanBoundedMode,
     ScanStartupMode,
     StatementDeletedError,
+    StatementNotFoundError,
     StatementProperties,
 )
 from confluent_sql.exceptions import NotSupportedError, OperationalError, RequestTimeoutError
@@ -1790,20 +1792,28 @@ class TestStreamingQueries:
         assert deleted_error.statement_name == statement_name
         assert statement_name in str(deleted_error)
 
-        # The statement is gone for direct result fetches too. (Already true once the generator
-        # saw it, but poll anyway rather than assume the two views agree to the millisecond.)
-        def results_fetch_sees_deletion(ctx):
+        # The statement is gone for direct reads too: /results serves no page (a 404, or a 200
+        # without data, which only the status tells apart from a failing statement, #357), and the
+        # status itself is a 404. (Already true once the generator saw it, but poll anyway rather
+        # than assume the views agree to the millisecond.)
+        def direct_reads_see_deletion(ctx):
             try:
                 populated_table_connection._get_statement_results(statement_name, None, ctx=ctx)
-            except StatementDeletedError:
+            except (StatementDeletedError, ResultsNotReadyError):
+                pass
+            else:
+                return None
+            try:
+                populated_table_connection.get_statement(statement_name)
+            except StatementNotFoundError:
                 return True
             return None
 
         assert poll_until(
-            results_fetch_sees_deletion,
+            direct_reads_see_deletion,
             timeout=DELETION_VISIBLE_TIMEOUT_SECS,
             on_timeout=lambda: OperationalError(
-                f"Statement {statement_name} results still fetchable after deletion"
+                f"Statement {statement_name} still readable after deletion"
             ),
         )
 
