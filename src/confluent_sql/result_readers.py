@@ -32,9 +32,16 @@ from itertools import islice
 from typing import TYPE_CHECKING, Generic, NamedTuple, TypeAlias, TypeVar
 
 from .context import BACKGROUND, Context
-from .exceptions import InterfaceError, NotSupportedError, RequestTimeoutError
+from .exceptions import (
+    InterfaceError,
+    NotSupportedError,
+    RequestTimeoutError,
+    ResultsNotReadyError,
+    StatementDeletedError,
+    StatementNotFoundError,
+)
 from .execution_mode import ExecutionMode
-from .statement import Op, Schema, Statement
+from .statement import Op, Schema, Statement, raise_if_broken
 from .types import StrAnyDict, SupportedPythonTypes
 
 if TYPE_CHECKING:
@@ -68,6 +75,11 @@ class FetchMetrics:
     empty_page_fetches: int = 0
     """Number of times the reader fetched a page of results that contained no rows."""
 
+    not_ready_fetches: int = 0
+    """Number of times the server answered that results weren't readable yet
+    (`ResultsNotReadyError`: a 409 "not ready", or a 200 with no data). Not counted as page
+    fetches."""
+
     fetch_request_secs: float = 0.0
     """Total elapsed seconds spent on results fetch operations (excluding any pauses)."""
 
@@ -95,6 +107,11 @@ class FetchMetrics:
     def prep_for_fetch(self) -> None:
         """Call before starting a fetch operation to record the start time."""
         self._before_fetch_timestamp = time.monotonic()
+
+    def record_not_ready(self) -> None:
+        """Call when a fetch was answered "not ready yet" instead of with a page."""
+        self.not_ready_fetches += 1
+        self._before_fetch_timestamp = None
 
     def record_fetch_completion(self, rows_fetched: int) -> None:
         """Call after completing a fetch operation to update metrics.
@@ -524,6 +541,10 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
           last one is raised. A successful fetch, even an empty page, ends the run. The failed
           fetch leaves reader state untouched, so the retry (or a caller's own retry after the
           raise) asks for the same page again.
+        - A "not ready yet" answer (#357) is handled within the same window: once the statement's
+          status shows it isn't broken, the same page is asked for again. Such an answer is
+          neither progress nor a failure, so it doesn't restart the window; if the window runs
+          out first, `ResultsNotReadyError` is raised.
 
         Note: This blocking behavior differs from fetchone/fetchmany in streaming
         mode, which return immediately with None/empty list if no data is buffered.
@@ -557,7 +578,7 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
                     self._connection.timeouts.statement_results_response_wallclock_secs
                 )
             try:
-                self._fetch_next_page(ctx=run_ctx)
+                served = self._fetch_next_page(ctx=run_ctx)
             except RequestTimeoutError as e:
                 remaining = run_ctx.remaining_secs()
                 if remaining is not None and remaining <= 0:
@@ -566,7 +587,17 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
                     f"Results page fetch timed out ({remaining:.1f}s left), will retry: {e}"
                 )
             else:
-                run_ctx = None
+                if served:
+                    run_ctx = None
+                else:
+                    remaining = run_ctx.remaining_secs()
+                    if remaining is not None and remaining <= 0:
+                        window = self._connection.timeouts.statement_results_response_wallclock_secs
+                        raise ResultsNotReadyError(
+                            f"Results for statement '{self._statement.name}' were not readable"
+                            f" within {window}s",
+                            self._statement.name,
+                        )
 
     def _pause_before_fetch(self) -> None:
         """Sleep out what is left of the configured pause since the last fetch, if anything, so the
@@ -580,12 +611,20 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
             time.sleep(pause_secs)
             self._metrics.paused_before_fetch(pause_secs)
 
-    def _fetch_next_page(self, *, ctx: Context = BACKGROUND) -> None:
+    def _fetch_next_page(self, *, ctx: Context = BACKGROUND) -> bool:
         """Try to fetch and process the next page of results, under `ctx` (the blocking read's
         current window; no deadline for a non-blocking fetch).
 
         Pauses momentarily periodically if configured to avoid hard loops
         and possible rate limiting when data isn't available yet in streaming scenarios.
+
+        Returns True if a page was served (perhaps empty), or False if the server answered that
+        results aren't readable yet. Then the statement's status has been checked, and paging state
+        is untouched, so the next fetch asks for the same page again.
+
+        Raises:
+            OperationalError: If, on a "not ready" answer, the statement turns out to have failed,
+                stopped or been deleted (`StatementStoppedError`, `StatementDeletedError`).
         """
 
         if not self._statement.can_fetch_results(self._execution_mode):
@@ -599,9 +638,24 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
 
         # Get (possibly empty) list of ChangelogRow results from the server and the next page link,
         # if any, for the next fetch.
-        results, next_page_link = self._connection._get_statement_results(
-            self._statement.name, self._next_page, ctx=ctx
-        )
+        try:
+            results, next_page_link = self._connection._get_statement_results(
+                self._statement.name, self._next_page, ctx=ctx
+            )
+        except ResultsNotReadyError:
+            # Pacing still counts this request; paging state (_fetch_next_page_called, _next_page)
+            # must not, or an unread result would look exhausted.
+            self._most_recent_results_fetch_time = time.monotonic()
+            self._metrics.record_not_ready()
+            try:
+                self._raise_if_statement_broken(ctx)
+            except RequestTimeoutError:
+                # A blocking read whose window ran out during the check reports what it knows:
+                # not ready within the window. Otherwise the timeout is the caller's to handle.
+                remaining = ctx.remaining_secs()
+                if remaining is None or remaining > 0:
+                    raise
+            return False
 
         # Do the accounting that we did just fetch results
         self._fetch_next_page_called = True
@@ -610,7 +664,7 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
         self._next_page = next_page_link
 
         if len(results) == 0:
-            return  # No results to process, but we did just fetch and update metrics, so return
+            return True  # An empty page: nothing to process, but the fetch is accounted for
 
         # Process each changelog row just fetched ...
 
@@ -629,6 +683,22 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
             formatted_row = row_formatter_format(decoded_row)
             # Retain the row (and perhaps also the operation) in the reader's internal state
             retain(res.op, formatted_row)
+        return True
+
+    def _raise_if_statement_broken(self, ctx: Context) -> None:
+        """Fetch the statement's current status and raise if it failed, stopped or was deleted.
+
+        The reader's own `_statement` is the copy it was created with. A "not ready" answer is
+        the moment to look again: a statement failing at run time answers so even before its
+        status says FAILED, so a status that is still fine just means "ask again later".
+        """
+        statements = self._connection._statements
+        name = self._statement.name
+        try:
+            current = statements.get(name, ctx=ctx)
+        except StatementNotFoundError as e:
+            raise StatementDeletedError(f"Statement '{name}' has been deleted", name) from e
+        raise_if_broken(current, cause=lambda: statements.latest_exception_message(name, ctx=ctx))
 
 
 class AppendOnlyResultReader(ResultReader[ResultTupleOrDict]):
