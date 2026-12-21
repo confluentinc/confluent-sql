@@ -749,6 +749,58 @@ class TestNotReadyResults(_PageReplayingReaders):
         # 10s + 10s + 10s reaches the 30s window on the third not-ready answer.
         assert mock_connection._get_statement_results.call_count == 3
 
+    def test_a_status_check_timing_out_past_the_window_reports_not_ready(
+        self, mock_connection, mock_statement_with_schema, status, fake_clock
+    ):
+        """The window runs out during the status check that follows a not-ready answer: the read
+        reports what it knows (not ready within the window), not the check's request timeout."""
+        reader = self._reader(
+            mock_connection, mock_statement_with_schema, ExecutionMode.SNAPSHOT, self._not_ready()
+        )
+
+        def slow_status(*_args, **_kwargs):
+            fake_clock[0] += self.WINDOW_SECS + 1
+            raise RequestTimeoutError("status check timed out")
+
+        mock_connection._statements.get.side_effect = slow_status
+
+        with pytest.raises(ResultsNotReadyError, match="30"):
+            next(reader)
+
+    def test_a_status_check_timing_out_within_the_window_is_retried(
+        self,
+        mock_connection,
+        mock_statement_with_schema,
+        status,
+        fake_clock,
+    ):
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.SNAPSHOT,
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+        mock_connection._statements.get.side_effect = RequestTimeoutError("status check timed out")
+
+        assert list(reader) == [(1, "n1", 100)]
+
+    def test_a_nonblocking_fetch_surfaces_a_status_check_timeout(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.STREAMING_QUERY,
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+        mock_connection._statements.get.side_effect = RequestTimeoutError("status check timed out")
+
+        with pytest.raises(RequestTimeoutError):
+            reader.fetchone()
+        assert reader.fetchone() == (1, "n1", 100)  # state intact: the caller's retry works
+
     def test_not_ready_answers_are_counted_apart_from_pages(
         self, mock_connection, mock_statement_with_schema, status
     ):

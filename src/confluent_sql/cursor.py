@@ -28,7 +28,7 @@ else:
     from typing_extensions import TypeVar
 
 from .changelog_compressor import ChangelogCompressor, create_changelog_compressor
-from .context import Context
+from .context import BACKGROUND, Context
 from .exceptions import (
     ComputePoolExhaustedError,
     InterfaceError,
@@ -849,7 +849,7 @@ class Cursor(Generic[RowT_co]):
         response = self._connection._get_statement(self._statement.name, ctx=ctx)
         self._statement = Statement.from_response(self._connection._row_type_registry, response)
 
-        self._raise_if_statement_is_broken()
+        self._raise_if_statement_is_broken(ctx)
 
         if not self._statement.can_fetch_results(self._execution_mode):
             return False
@@ -874,9 +874,10 @@ class Cursor(Generic[RowT_co]):
             )
         return True
 
-    def _raise_if_statement_is_broken(self) -> None:
+    def _raise_if_statement_is_broken(self, ctx: Context = BACKGROUND) -> None:
         """Raise an exception if self._statement is in a failed, degraded, stopped, or
-        pool-exhausted state.
+        pool-exhausted state. `ctx` bounds the extra request a FAILED statement costs (its
+        `/exceptions` cause): pass the readiness wait's, so reporting can't outrun its deadline.
 
         Raises:
             OperationalError: If the statement is failed or degraded.
@@ -893,7 +894,7 @@ class Cursor(Generic[RowT_co]):
         statement = self._statement
         statements = self._connection._statements
         raise_if_broken(
-            statement, cause=lambda: statements.latest_exception_message(statement.name)
+            statement, cause=lambda: statements.latest_exception_message(statement.name, ctx=ctx)
         )
 
         # If was submitted to an overloaded compute pool, then at this

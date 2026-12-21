@@ -647,7 +647,14 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
             # must not, or an unread result would look exhausted.
             self._most_recent_results_fetch_time = time.monotonic()
             self._metrics.record_not_ready()
-            self._raise_if_statement_broken(ctx)
+            try:
+                self._raise_if_statement_broken(ctx)
+            except RequestTimeoutError:
+                # A blocking read whose window ran out during the check reports what it knows:
+                # not ready within the window. Otherwise the timeout is the caller's to handle.
+                remaining = ctx.remaining_secs()
+                if remaining is None or remaining > 0:
+                    raise
             return False
 
         # Do the accounting that we did just fetch results
