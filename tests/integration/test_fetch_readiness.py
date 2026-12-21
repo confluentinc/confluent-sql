@@ -35,7 +35,9 @@ from confluent_sql import (
     Cursor,
     ExecutionMode,
     OperationalError,
+    RequestTimeoutError,
     ScanBoundedMode,
+    StatementDeletedError,
     StatementProperties,
 )
 from confluent_sql.polling import poll_until
@@ -412,30 +414,61 @@ def test_query_reads_correct_results(
         cursor.close()
 
 
-def test_run_time_failure_raises(populated_table_connection: Connection, test_table_name: str):
-    """Row 1b: a snapshot SELECT that fails at run time raises, in execute() or at the latest on
-    the first fetch; it never reads as an empty success. c2 holds 'name1'..'name10', so the CAST
-    passes planning and fails on the first row. Any OperationalError would satisfy the raising
-    (a readiness timeout or a transport error is one too), so the statement must also really be
-    FAILED on the server."""
+def _read_until_raises(cursor: Cursor) -> OperationalError:
+    """Fetch until the read raises, and return what it raised. Rows arriving, or no error within
+    READ_TIMEOUT_SECS, fail the test. A request timeout is no news, not the error looked for."""
+
+    def attempt(_ctx) -> OperationalError | None:
+        try:
+            rows = cursor.fetchmany(10)
+        except RequestTimeoutError:
+            return None
+        except OperationalError as e:
+            return e
+        if rows:
+            pytest.fail(f"run-time failure read as success: rows={rows}")
+        return None
+
+    return poll_until(
+        attempt,
+        timeout=READ_TIMEOUT_SECS,
+        on_timeout=lambda: OperationalError("the run-time failure never surfaced"),
+    )
+
+
+@pytest.mark.parametrize("mode", [SNAPSHOT, STREAMING], ids=["snapshot", "streaming"])
+def test_run_time_failure_raises(
+    populated_table_connection: Connection, test_table_name: str, mode: ExecutionMode
+):
+    """Row 1b: a SELECT that fails at run time raises, in execute() or on a later fetch; it never
+    reads as an empty success. c2 holds 'name1'..'name10', so the CAST passes planning and fails on
+    the first row.
+
+    The error must also say what happened. A statement failing at run time answers /results with
+    no data, in streaming mode seconds before its status says FAILED, which the driver used to
+    report as a deleted statement (#357). So: no StatementDeletedError, the cause from the
+    statement's /exceptions in the message, and the statement really FAILED on the server (any
+    OperationalError, a readiness timeout included, would satisfy the raising alone)."""
     connection = populated_table_connection
-    raised_in = None
-    with connection.closing_cursor() as cursor:
+    cursor = connection.cursor(mode=mode)
+    try:
         try:
             cursor.execute(
                 f"SELECT CAST(c2 AS INT) AS n FROM {test_table_name}", timeout=EXECUTE_TIMEOUT_SECS
             )
-        except OperationalError:
-            raised_in = "execute"
+        except OperationalError as e:
+            raised_in, error = "execute", e
         else:
-            with suppress(OperationalError):
-                rows = cursor.fetchall()
-                pytest.fail(f"run-time failure read as success: rows={rows}")
-            raised_in = "fetch"
+            raised_in, error = "fetch", _read_until_raises(cursor)
+
+        assert not isinstance(error, StatementDeletedError), error
+        assert "Cause: " in str(error), error
         assert cursor.statement is not None
         phase = connection.get_statement(cursor.statement.name).phase
         assert phase is Phase.FAILED, f"raised in {raised_in}, but the statement is {phase}"
-    print(f"run-time failure surfaced in {raised_in}")
+    finally:
+        cursor.close()
+    print(f"run-time failure surfaced in {raised_in}: {error}")
 
 
 @pytest.mark.integration_with_mocks
