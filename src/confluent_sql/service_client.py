@@ -33,8 +33,9 @@ StatusExceptions = Mapping[int, Callable[[httpx.Response], Exception]]
 """HTTP status -> factory building the exception to raise for it. The factory is handed the
 response and *returns* the exception (the framework raises it): a lambda cannot contain `raise`."""
 
-SendPolicy = Callable[[Callable[[], httpx.Response]], httpx.Response]
-"""Wraps the one-shot send of a single HTTP call, e.g. to apply the connection's reauth policy."""
+SendPolicy = Callable[[Callable[[], httpx.Response], Context], httpx.Response]
+"""Wraps the one-shot send of a single HTTP call, e.g. to apply the connection's reauth policy.
+It is handed the request's `Context`, whose `interactive_reauth` can refuse a browser login."""
 
 
 class Requester(Protocol):
@@ -57,7 +58,7 @@ class Requester(Protocol):
     ) -> httpx.Response: ...
 
 
-def _run_directly(do_request: Callable[[], httpx.Response]) -> httpx.Response:
+def _run_directly(do_request: Callable[[], httpx.Response], _ctx: Context) -> httpx.Response:
     return do_request()
 
 
@@ -272,7 +273,7 @@ class ServiceClient:
             # reauthentication, say) sees the time left by then.
             return client.request(method, url, **self._clamped_to_ctx(client, ctx, kwargs))
 
-        response = self._send_policy(send)
+        response = self._send_policy(send, ctx)
         logger.debug("Response: %s", response.content if log_body else _BODY_NOT_LOGGED)
         return response
 
