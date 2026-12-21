@@ -760,17 +760,12 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
     def _check_on_pending_statement(self, ctx: Context) -> None:
         """After an empty page, check on a statement that may still be PENDING. The page was
         progress, so a status check that times out is only put off to the next empty page, while
-        execute()'s timeout leaves time for one. Empty pages restart a blocking read's window, so
-        that timeout is the only bound on how long a statement whose status can't be fetched is
-        waited on."""
+        execute()'s timeout leaves time for one (past it, the check raises instead). Empty pages
+        restart a blocking read's window, so that timeout is the only bound on how long a
+        statement whose status can't be fetched is waited on."""
         try:
             self._raise_if_statement_broken(ctx)
         except RequestTimeoutError as e:
-            if _expired(self._pending_ctx):
-                raise OperationalError(
-                    f"Statement '{self._statement.name}' could not be seen past PENDING before"
-                    " execute()'s timeout ran out: its status check timed out"
-                ) from e
             logger.info(f"Status check after an empty page timed out, will retry: {e}")
 
     def _raise_if_statement_broken(self, ctx: Context) -> Statement:
@@ -783,15 +778,33 @@ class ResultReader(Generic[ReaderOutput], abc.ABC):
         before its status says FAILED, so a status that is still fine just means "ask again
         later". So is an empty page while the statement may still be PENDING, which is what
         execute()'s own wait used to watch for.
+
+        While the statement may still be PENDING and execute()'s timeout has time left, the
+        requests are capped at that time as well as by `ctx`, and one timing out there raises
+        `OperationalError`. Past that timeout they get `ctx` alone, so a late fetch can still find
+        the statement RUNNING.
         """
         statements = self._connection._statements
         statement = self._statement
         name = statement.name
+        refresh_ctx = ctx
+        pending_left = self._pending_ctx.remaining_secs()
+        if self._awaiting_running and pending_left is not None and pending_left > 0:
+            refresh_ctx = ctx.with_timeout(pending_left)
         try:
-            current = statements.get(name, ctx=ctx)
+            current = statements.get(name, ctx=refresh_ctx)
         except StatementNotFoundError as e:
             raise StatementDeletedError(f"Statement '{name}' has been deleted", name) from e
-        raise_if_broken(current, cause=lambda: statements.latest_exception_message(name, ctx=ctx))
+        except RequestTimeoutError as e:
+            if self._awaiting_running and _expired(self._pending_ctx):
+                raise OperationalError(
+                    f"Statement '{name}' could not be seen past PENDING before execute()'s"
+                    " timeout ran out: its status check timed out"
+                ) from e
+            raise
+        raise_if_broken(
+            current, cause=lambda: statements.latest_exception_message(name, ctx=refresh_ctx)
+        )
 
         def delete() -> None:
             self._connection.delete_statement(name)

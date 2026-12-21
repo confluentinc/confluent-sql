@@ -1131,6 +1131,69 @@ class TestPendingStatementWatch(_StatusCheckingReaders):
         # 3s leaves time; 6s is past the 5s deadline.
         assert mock_connection._get_statement_results.call_count == 2
 
+    def test_a_status_refresh_is_capped_at_execute_s_remaining_budget(
+        self, mock_connection, pending_statement, statuses, fake_clock
+    ):
+        """With 1s of execute()'s timeout left, a slow refresh can't use up the 30s read window
+        before the deadline is checked."""
+        statuses("RUNNING")
+        reader = self._reader(
+            mock_connection,
+            pending_statement,
+            ExecutionMode.SNAPSHOT,
+            self._empty(),
+            (self._rows(1), None),
+            pending_ctx=Context(deadline=fake_clock[0] + 1.0),
+        )
+
+        assert list(reader) == [(1, "n1", 100)]
+        refresh_ctx = mock_connection._statements.get.call_args.kwargs["ctx"]
+        assert refresh_ctx.remaining_secs() == pytest.approx(1.0)
+
+    def test_a_refresh_past_execute_s_timeout_gets_the_read_s_window(
+        self, mock_connection, pending_statement, statuses, fake_clock
+    ):
+        """Past the deadline the refresh isn't capped at nothing: a late fetch can still find
+        the statement RUNNING."""
+        statuses("RUNNING")
+        reader = self._reader(
+            mock_connection,
+            pending_statement,
+            ExecutionMode.SNAPSHOT,
+            self._empty(),
+            (self._rows(1), None),
+            pending_ctx=Context(deadline=fake_clock[0] - 1.0),
+        )
+
+        assert list(reader) == [(1, "n1", 100)]
+        refresh_ctx = mock_connection._statements.get.call_args.kwargs["ctx"]
+        assert refresh_ctx.remaining_secs() == pytest.approx(self.WINDOW_SECS)
+
+    def test_a_capped_refresh_timing_out_after_not_ready_raises_past_execute_s_timeout(
+        self, mock_connection, pending_statement, statuses, fake_clock
+    ):
+        """The refresh after a not-ready answer runs to execute()'s deadline and times out
+        there: that is the statement outlasting execute()'s timeout, not a slow page to retry."""
+
+        def refresh_until_deadline(_name, *, ctx):
+            fake_clock[0] += ctx.remaining_secs()
+            raise RequestTimeoutError("slow")
+
+        mock_connection._statements.get.side_effect = refresh_until_deadline
+        reader = self._reader(
+            mock_connection,
+            pending_statement,
+            ExecutionMode.SNAPSHOT,
+            self._not_ready(),
+            pending_ctx=Context(deadline=fake_clock[0] + 2.0),
+        )
+
+        with pytest.raises(OperationalError, match="execute\\(\\)'s timeout") as exc_info:
+            next(reader)
+
+        assert isinstance(exc_info.value.__cause__, RequestTimeoutError)
+        assert mock_connection._get_statement_results.call_count == 1
+
     def test_a_status_refresh_timing_out_after_an_empty_page_is_tried_again_later(
         self, mock_connection, pending_statement, statuses
     ):
