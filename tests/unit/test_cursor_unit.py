@@ -1473,10 +1473,11 @@ class TestClose:
         cursor._connection._statements.get.assert_not_called()  # type: ignore[attr-defined]
         cursor._connection.delete_statement.assert_called_once()  # type: ignore[attr-defined]
 
-    def test_close_bounds_its_refresh_by_the_request_timeout(
+    def test_close_bounds_its_refresh_and_never_waits_on_a_login(
         self, cursor_with_statement_factory, statement_factory
     ):
-        """close() mustn't hang on a slow server through the GET's retries."""
+        """close() mustn't hang on a slow server through the GET's retries, nor on an OAuth
+        sign-in in a browser."""
         cursor = self._closing(
             cursor_with_statement_factory, statement_factory, "RUNNING", "RUNNING"
         )
@@ -1487,6 +1488,27 @@ class TestClose:
         remaining = ctx.remaining_secs()
         assert remaining is not None
         assert remaining <= cursor._connection.timeouts.httpx_request_timeout_secs
+        # Nor block on an OAuth browser login: an expired session fails the refresh instead.
+        assert ctx.interactive_reauth is False
+
+    def test_close_leaves_a_same_named_replacement_alone(
+        self, cursor_with_statement_factory, statement_factory
+    ):
+        """A caller can reuse a statement name: if this cursor's statement was deleted and a new
+        one under its name has finished, the refresh finds the newcomer (a different server UID).
+        That means this cursor's statement is gone, not that the newcomer is this cursor's."""
+        replacement = statement_factory(phase="COMPLETED")
+        replacement.statement_id = "a-different-uid"
+        cursor = cursor_with_statement_factory(phase="RUNNING")
+        cursor._connection._statements.get.return_value = replacement  # type: ignore[attr-defined]
+        tracked = cursor.statement
+
+        cursor.close()
+
+        cursor._connection.delete_statement.assert_not_called()  # type: ignore[attr-defined]
+        assert cursor.statement is tracked
+        assert tracked.is_deleted
+        assert not replacement.is_deleted
 
     def test_close_marks_a_statement_found_gone_deleted(
         self, cursor_with_statement_factory, statement_factory

@@ -760,6 +760,10 @@ class TestCursor:
                 timeout=60,
                 on_timeout=lambda: OperationalError(f"Statement {name} not COMPLETED in 60s"),
             )
+            # This fast query may already have been COMPLETED when execute() returned, which
+            # close() would delete without looking again. Make the cursor's copy stale, as it
+            # usually is, so the test exercises the refresh; the server state stays real.
+            cursor.statement._phase = Phase.RUNNING
         finally:
             cursor.close()
 

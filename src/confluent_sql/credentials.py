@@ -24,6 +24,7 @@ from typing import Literal
 import httpx
 
 from .auth import FlinkBearerAuth
+from .context import BACKGROUND, Context
 from .exceptions import (
     InterfaceError,
     InternalError,
@@ -488,16 +489,20 @@ class ConnectionCredentials:
         )
 
     # --- Reauthentication
-    def send_with_policy(self, do_request: Callable[[], httpx.Response]) -> httpx.Response:
+    def send_with_policy(
+        self, do_request: Callable[[], httpx.Response], ctx: Context = BACKGROUND
+    ) -> httpx.Response:
         """Run one HTTP call, applying `self.reauth_policy` if it raises `ReauthenticationRequired`
         -- the only exception an `auth="oauth"` client's `httpx.Auth` view can raise instead
         of stamping a request, once its session's refresh token can no longer be used.
 
-        `"raise"` lets it propagate untouched. `"auto"` (the default) instead blocks on
-        the holder's `reauthenticate()` -- itself single-flighted process-wide, so concurrent
-        callers hitting the wall together still cost one browser bounce -- and retries
-        `do_request` exactly once; a `reauthenticate()` failure (a denied/timed-out login, a
-        failed token exchange) propagates as-is, and is not retried further.
+        `"raise"` lets it propagate untouched, and so does a request whose `ctx` refuses an
+        interactive reauthentication (`Context.without_interactive_reauth()`). `"auto"` (the
+        default) instead blocks on the holder's `reauthenticate()` -- itself single-flighted
+        process-wide, so concurrent callers hitting the wall together still cost one browser
+        bounce -- and retries `do_request` exactly once; a `reauthenticate()` failure (a
+        denied/timed-out login, a failed token exchange) propagates as-is, and is not retried
+        further.
 
         The sole chokepoint for this: every HTTP call a `Connection` makes, Flink or
         control-plane, funnels through here as every `ServiceClient`'s `send_policy`.
@@ -505,7 +510,7 @@ class ConnectionCredentials:
         try:
             return do_request()
         except ReauthenticationRequired:
-            if self.reauth_policy == "raise":
+            if self.reauth_policy == "raise" or not ctx.interactive_reauth:
                 raise
             oauth_reauthenticate()
             return do_request()
