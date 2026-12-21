@@ -1193,7 +1193,7 @@ class Connection:
             # Refresh a Statement object's state
             stmt = connection.get_statement(stmt)
             if stmt.can_fetch_results(ExecutionMode.SNAPSHOT):
-                # Results are ready
+                # Results can be read: a query from PENDING on, a write once settled
                 ...
         """
         return self._statements.get(statement)

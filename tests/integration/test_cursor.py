@@ -39,6 +39,10 @@ COMPLETED after its rows are read. Generous for the cold compute-pool start (#22
 STREAMING = ExecutionMode.STREAMING_QUERY
 SNAPSHOT = ExecutionMode.SNAPSHOT
 
+QUERY_RETURN_PHASES = (Phase.PENDING, Phase.RUNNING)
+"""The phases execute() returns a query in: as soon as its status carries traits, often still
+PENDING (#357), and before any terminal phase for a query that runs for a while."""
+
 BATCH_A_IDS = [1, 2, 3]
 BATCH_B_IDS = [101, 102, 103]
 
@@ -159,10 +163,9 @@ class TestCursor:
 
         assert cursor._statement is not None
         assert cursor._statement.is_bounded is True
-        # A bounded, append-only snapshot query like this one is ready as soon as RUNNING
-        # (#205) -- not pinned to COMPLETED, which the fast-completing query may or may not
-        # still be sitting in by the time execute() returns.
-        assert cursor._statement.phase in (Phase.RUNNING, Phase.COMPLETED)
+        # A query is ready as soon as its status carries traits (#357), so execute() may
+        # return it PENDING or RUNNING; this fast one may also have COMPLETED by then.
+        assert cursor._statement.phase in (*QUERY_RETURN_PHASES, Phase.COMPLETED)
         assert cursor._statement.name is not None
         assert cursor._statement.sql_kind == "SELECT"
         assert cursor._statement.is_append_only is True
@@ -310,11 +313,11 @@ class TestCursor:
             properties=StatementProperties(state_ttl=timedelta(milliseconds=100)),
         )
 
-        # Verify statement was created and is ready. A bounded, append-only snapshot query
-        # like this one is ready as soon as RUNNING (#205), so this isn't pinned to COMPLETED.
+        # Verify statement was created and is ready. A query is ready as soon as its status
+        # carries traits (#357), so this isn't pinned to COMPLETED.
         statement = cursor._statement
         assert statement is not None
-        assert statement.phase in (Phase.RUNNING, Phase.COMPLETED)
+        assert statement.phase in (*QUERY_RETURN_PHASES, Phase.COMPLETED)
         assert statement.name is not None
 
         # Verify the property is present in the statement properties
@@ -502,7 +505,7 @@ class TestCursor:
                 return
             statement = cursor.statement
             assert statement is not None
-            assert statement.phase is Phase.RUNNING
+            assert statement.phase in QUERY_RETURN_PHASES
             assert statement.warnings == []
             # Echoed exactly as sent: the server fills in no startup timestamp of its own.
             assert "sql.tables.scan.startup.timestamp-millis" not in statement.properties
@@ -806,7 +809,7 @@ class TestCursor:
             assert statement is not None
             assert statement.is_bounded is False
             assert statement.is_append_only is True
-            assert statement.phase is Phase.RUNNING
+            assert statement.phase in QUERY_RETURN_PHASES
 
             rows = []
             max_wait_iterations = 30  # Wait up to 30 seconds
@@ -847,7 +850,7 @@ class TestCursor:
             assert statement is not None
             assert statement.is_bounded is False
             assert statement.is_append_only is False
-            assert statement.phase is Phase.RUNNING
+            assert statement.phase in QUERY_RETURN_PHASES
 
             max_wait_iterations = 20  # Do up to this many iterations of fetchmany() loop.
             wait_iterations = 0
@@ -922,7 +925,7 @@ class TestCursor:
             statement = cursor.statement
             assert statement is not None
             assert statement.is_bounded is False
-            assert statement.phase is Phase.RUNNING
+            assert statement.phase in QUERY_RETURN_PHASES
 
             with pytest.raises(
                 NotSupportedError,
@@ -1143,7 +1146,7 @@ class TestChangelogCompressorUpsertColumns:
             assert statement is not None
             assert statement.is_bounded is False
             assert statement.is_append_only is False
-            assert statement.phase is Phase.RUNNING
+            assert statement.phase in QUERY_RETURN_PHASES
 
             # Verify upsert columns trait
             assert statement.traits is not None
@@ -1234,7 +1237,7 @@ class TestChangelogCompressorUpsertColumns:
             assert statement is not None
             assert statement.is_bounded is False
             assert statement.is_append_only is False
-            assert statement.phase is Phase.RUNNING
+            assert statement.phase in QUERY_RETURN_PHASES
 
             # Verify upsert columns trait
             assert statement.traits is not None
@@ -1341,7 +1344,7 @@ class TestChangelogCompressorUpsertColumns:
             assert statement is not None
             assert statement.is_bounded is False
             assert statement.is_append_only is False
-            assert statement.phase is Phase.RUNNING
+            assert statement.phase in QUERY_RETURN_PHASES
 
             # Verify NO upsert columns (global aggregation): the server reports these as None
             # or as an empty list, both of which select NoUpsertColumnsCompressor.
@@ -1865,7 +1868,7 @@ class TestStreamingQueries:
             assert (
                 not statement.is_append_only
             )  # Will be a retractable changelog due to the count(*) aggregation.
-            assert statement.phase in [Phase.RUNNING, Phase.COMPLETED]
+            assert statement.phase in (*QUERY_RETURN_PHASES, Phase.COMPLETED)
 
             # Use changelog compressor to get the final result snapshot
             compressor = cursor.changelog_compressor()
@@ -1971,10 +1974,10 @@ class TestStreamingQueries:
             assert statement.sql_kind == "SELECT"
             assert statement.is_bounded
             assert statement.is_append_only
-            assert statement.phase == Phase.RUNNING, (
-                "execute() should have returned while the statement was still RUNNING, "
-                f"before reaching a terminal phase; observed phase={statement.phase}. This "
-                "is the #205 behavior under test -- if the query completes too fast to "
+            assert statement.phase in QUERY_RETURN_PHASES, (
+                "execute() should have returned while the statement was still PENDING or "
+                f"RUNNING, before reaching a terminal phase; observed phase={statement.phase}. "
+                "This is the #205 behavior under test -- if the query completes too fast to "
                 "observe this, size the workload up rather than relaxing this assertion."
             )
 
