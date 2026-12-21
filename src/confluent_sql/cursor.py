@@ -28,13 +28,12 @@ else:
     from typing_extensions import TypeVar
 
 from .changelog_compressor import ChangelogCompressor, create_changelog_compressor
-from .context import Context
+from .context import BACKGROUND, Context
 from .exceptions import (
     ComputePoolExhaustedError,
     InterfaceError,
     OperationalError,
     ProgrammingError,
-    StatementStoppedError,
 )
 from .execution_mode import ExecutionMode
 from .polling import poll_until
@@ -47,7 +46,7 @@ from .result_readers import (
     ResultTupleOrDict,
     StatementResultTuple,
 )
-from .statement import Statement, StatementWarning
+from .statement import Statement, StatementWarning, raise_if_broken
 from .statement_properties import Property, StatementProperties, validate_properties_dict
 from .types import PropertiesDict, StrAnyDict, convert_statement_parameters
 
@@ -850,7 +849,7 @@ class Cursor(Generic[RowT_co]):
         response = self._connection._get_statement(self._statement.name, ctx=ctx)
         self._statement = Statement.from_response(self._connection._row_type_registry, response)
 
-        self._raise_if_statement_is_broken()
+        self._raise_if_statement_is_broken(ctx)
 
         if not self._statement.can_fetch_results(self._execution_mode):
             return False
@@ -875,9 +874,10 @@ class Cursor(Generic[RowT_co]):
             )
         return True
 
-    def _raise_if_statement_is_broken(self) -> None:
+    def _raise_if_statement_is_broken(self, ctx: Context = BACKGROUND) -> None:
         """Raise an exception if self._statement is in a failed, degraded, stopped, or
-        pool-exhausted state.
+        pool-exhausted state. `ctx` bounds the extra request a FAILED statement costs (its
+        `/exceptions` cause): pass the readiness wait's, so reporting can't outrun its deadline.
 
         Raises:
             OperationalError: If the statement is failed or degraded.
@@ -892,31 +892,10 @@ class Cursor(Generic[RowT_co]):
             )  # pragma: no cover
 
         statement = self._statement
-        if statement.is_failed:
-            raise OperationalError(
-                f"Statement '{statement.name}' failed: {statement.status.get('detail', '')}"
-            )
-
-        # If the statement is degraded (unbounded and in a bad state), hmm.
-        # For now, treat it as an error.
-        if statement.is_degraded:
-            raise OperationalError(
-                f"Statement '{statement.name}' is in DEGRADED state: {statement.status['detail']}"
-            )
-
-        # STOPPED is meant for a requested stop (Console, REST call, or another thread). But a
-        # Confluent Cloud bug (FCP-5061) reports a snapshot statement that fails at run time as
-        # STOPPED instead of FAILED, with the detail "This statement was stopped manually." That
-        # detail is wrong then, but it's the best we can pass on until FCP-5061 is fixed. Either
-        # way the statement stopped before it was ready, so it didn't succeed.
-        if statement.is_stopped:
-            raise StatementStoppedError(
-                f"Statement '{statement.name}' stopped before it was ready:"
-                f" {statement.status.get('detail', '')}",
-                statement_name=statement.name,
-                statement=statement,
-                phase=statement.phase,
-            )
+        statements = self._connection._statements
+        raise_if_broken(
+            statement, cause=lambda: statements.latest_exception_message(statement.name, ctx=ctx)
+        )
 
         # If was submitted to an overloaded compute pool, then at this
         # time we choose to both _delete_ the statement and raise a specific

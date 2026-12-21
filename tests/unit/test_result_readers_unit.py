@@ -6,7 +6,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from confluent_sql.exceptions import InterfaceError, OperationalError, RequestTimeoutError
+from confluent_sql.exceptions import (
+    InterfaceError,
+    OperationalError,
+    RequestTimeoutError,
+    ResultsNotReadyError,
+    StatementDeletedError,
+    StatementNotFoundError,
+    StatementStoppedError,
+)
 from confluent_sql.execution_mode import ExecutionMode
 from confluent_sql.result_readers import (
     AppendOnlyResultReader,
@@ -34,8 +42,11 @@ def schema_fixture():
 
 @pytest.fixture
 def mock_connection():
-    """Create a mock connection for testing."""
-    return MagicMock()
+    """Create a mock connection for testing, with a real blocking-read window: readers do
+    arithmetic on it (a retry's pacing pause is capped by the time it leaves)."""
+    connection = MagicMock()
+    connection.timeouts.statement_results_response_wallclock_secs = 30.0
+    return connection
 
 
 @pytest.fixture
@@ -113,11 +124,6 @@ class TestRowFormatter:
 
 class TestAppendOnlyResultReader:
     """Tests for AppendOnlyResultReader initialization and lazy formatter creation."""
-
-    @pytest.fixture
-    def mock_connection(self):
-        """Create a mock connection for testing result readers."""
-        return MagicMock()
 
     @pytest.fixture
     def mock_statement_without_schema(self):
@@ -356,13 +362,13 @@ class TestIsExhausted:
         assert reader._is_exhausted() is False
 
 
-class TestBlockingIterationToleratesPageTimeouts:
-    """One slow results GET (an httpx timeout, surfaced as RequestTimeoutError) is "no news yet" to
-    a reader that is blocking by contract -- iteration, fetchall(), snapshot fetches -- not a
-    failure (#236's shape, for result pages). The non-blocking streaming fetch path makes at most
-    one request and keeps surfacing the error, since its caller owns the polling loop."""
+class _PageReplayingReaders:
+    """Builds a reader over a mock connection whose result-page fetches replay canned pages."""
 
     PAGE_TOKEN = "page-2"
+
+    # A blocking read's tolerance is a wall-clock window, not an attempt count.
+    WINDOW_SECS = 30.0
 
     @staticmethod
     def _rows(*ids: int) -> list[ChangeloggedRow]:
@@ -382,6 +388,13 @@ class TestBlockingIterationToleratesPageTimeouts:
             execution_mode=mode,
             as_dict=False,
         )
+
+
+class TestBlockingIterationToleratesPageTimeouts(_PageReplayingReaders):
+    """One slow results GET (an httpx timeout, surfaced as RequestTimeoutError) is "no news yet" to
+    a reader that is blocking by contract -- iteration, fetchall(), snapshot fetches -- not a
+    failure (#236's shape, for result pages). The non-blocking streaming fetch path makes at most
+    one request and keeps surfacing the error, since its caller owns the polling loop."""
 
     def test_iteration_survives_a_timed_out_page_and_refetches_the_same_page(
         self, mock_connection, mock_statement_with_schema
@@ -404,9 +417,7 @@ class TestBlockingIterationToleratesPageTimeouts:
             ("test-query", self.PAGE_TOKEN),
         ]
 
-    # The tolerance is a wall-clock window, not an attempt count: how many slow pages fit in it
-    # depends only on how long each one took.
-    WINDOW_SECS = 30.0
+    # How many slow pages fit in the window depends only on how long each one took.
 
     @dataclass
     class _SlowPage:
@@ -590,3 +601,278 @@ class TestBlockingIterationToleratesPageTimeouts:
         assert mock_connection._get_statement_results.call_count == 1  # one request, no retry
 
         assert reader.fetchone() == (1, "n1", 100)  # the caller's own retry works: state intact
+
+
+class TestNotReadyResults(_PageReplayingReaders):
+    """`ResultsNotReadyError` (a 409 "not ready", or a 200 with no data) is "nothing yet" (#357):
+    the reader checks the statement's status, raising if it failed, stopped or was deleted, and
+    otherwise asks for the same page again. Blocking reads keep at it within their window, which a
+    not-ready answer does not restart; a non-blocking fetch returns empty."""
+
+    NAME = "test-query"
+
+    @pytest.fixture(autouse=True)
+    def fake_clock(self, monkeypatch):
+        """Fake time; a sleep advances it and is recorded in `self.slept`."""
+        clock = [1000.0]
+        self.slept: list[float] = []
+
+        def sleep(secs: float) -> None:
+            self.slept.append(secs)
+            clock[0] += secs
+
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "sleep", sleep)
+        return clock
+
+    @pytest.fixture
+    def status(self, mock_connection, row_type_registry, statement_response_factory):
+        """Set the phase (and detail) the status refresh reports; RUNNING until told otherwise."""
+
+        def set_status(phase: str = "RUNNING", detail: str = "") -> None:
+            mock_connection._statements.get.return_value = Statement.from_response(
+                row_type_registry,
+                statement_response_factory(name=self.NAME, phase=phase, status_detail=detail),
+            )
+
+        set_status()
+        mock_connection._statements.latest_exception_message.return_value = None
+        return set_status
+
+    @staticmethod
+    def _not_ready() -> ResultsNotReadyError:
+        return ResultsNotReadyError("not ready (409)", "test-query", http_status_code=409)
+
+    def test_iteration_asks_for_the_same_page_again(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.STREAMING_QUERY,
+            self._not_ready(),
+            ([], self.PAGE_TOKEN),
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+
+        assert list(reader) == [(1, "n1", 100)]
+        calls = mock_connection._get_statement_results.call_args_list
+        assert [c.args for c in calls] == [
+            (self.NAME, None),
+            (self.NAME, None),
+            (self.NAME, self.PAGE_TOKEN),
+            (self.NAME, self.PAGE_TOKEN),
+        ]
+        # The status was checked after each not-ready answer, bounded by the read's window.
+        assert mock_connection._statements.get.call_count == 2
+        assert mock_connection._statements.get.call_args.kwargs["ctx"].remaining_secs() is not None
+
+    def test_a_nonblocking_fetch_returns_empty_with_reader_state_untouched(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.STREAMING_QUERY,
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+
+        assert reader.fetchone() is None
+        assert mock_connection._get_statement_results.call_count == 1  # one request, no retry
+        assert reader.may_have_results  # not mistaken for the end of the results
+
+        assert reader.fetchone() == (1, "n1", 100)
+        assert mock_connection._get_statement_results.call_args.args == (self.NAME, None)
+
+    @pytest.mark.parametrize(
+        ("phase", "error", "match"),
+        [
+            ("FAILED", OperationalError, "failed: bad cast"),
+            ("DEGRADED", OperationalError, "DEGRADED state: bad cast"),
+            ("STOPPED", StatementStoppedError, "stopped before it was ready: bad cast"),
+        ],
+    )
+    @pytest.mark.parametrize("mode", [ExecutionMode.SNAPSHOT, ExecutionMode.STREAMING_QUERY])
+    def test_a_broken_statement_raises(
+        self, mock_connection, mock_statement_with_schema, status, phase, error, match, mode
+    ):
+        status(phase, "bad cast")
+        reader = self._reader(mock_connection, mock_statement_with_schema, mode, self._not_ready())
+
+        with pytest.raises(error, match=match):
+            reader.fetchone()
+
+    def test_a_failure_names_its_cause_from_the_exceptions_list(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        """The status detail only paraphrases a run-time failure; /exceptions has the cause."""
+        status("FAILED", "a value could not be converted to a numeric")
+        mock_connection._statements.latest_exception_message.return_value = (
+            "Failed to parse number: Invalid character found."
+        )
+        reader = self._reader(
+            mock_connection, mock_statement_with_schema, ExecutionMode.SNAPSHOT, self._not_ready()
+        )
+
+        with pytest.raises(OperationalError) as exc_info:
+            reader.fetchone()
+
+        message = str(exc_info.value)
+        assert "a value could not be converted to a numeric" in message
+        assert "Failed to parse number: Invalid character found." in message
+
+    def test_a_deleted_statement_raises_statement_deleted(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        mock_connection._statements.get.side_effect = StatementNotFoundError("gone", self.NAME)
+        reader = self._reader(
+            mock_connection, mock_statement_with_schema, ExecutionMode.SNAPSHOT, self._not_ready()
+        )
+
+        with pytest.raises(StatementDeletedError) as exc_info:
+            next(reader)
+
+        assert exc_info.value.statement_name == self.NAME
+
+    def test_not_ready_past_the_window_raises_and_does_not_restart_it(
+        self, mock_connection, mock_statement_with_schema, status, fake_clock
+    ):
+        """Not-ready answers are neither progress nor a failure: they don't restart the window,
+        so a statement whose results never become readable can't block a read forever."""
+
+        def slow_not_ready(*_args, ctx):  # noqa: ARG001
+            fake_clock[0] += 10.0
+            raise self._not_ready()
+
+        reader = self._reader(mock_connection, mock_statement_with_schema, ExecutionMode.SNAPSHOT)
+        mock_connection._get_statement_results.side_effect = slow_not_ready
+
+        with pytest.raises(ResultsNotReadyError, match="30"):
+            next(reader)
+
+        # 10s + 10s + 10s reaches the 30s window on the third not-ready answer.
+        assert mock_connection._get_statement_results.call_count == 3
+
+    def test_a_status_check_timing_out_past_the_window_reports_not_ready(
+        self, mock_connection, mock_statement_with_schema, status, fake_clock
+    ):
+        """The window runs out during the status check that follows a not-ready answer: the read
+        reports what it knows (not ready within the window), not the check's request timeout."""
+        reader = self._reader(
+            mock_connection, mock_statement_with_schema, ExecutionMode.SNAPSHOT, self._not_ready()
+        )
+
+        def slow_status(*_args, **_kwargs):
+            fake_clock[0] += self.WINDOW_SECS + 1
+            raise RequestTimeoutError("status check timed out")
+
+        mock_connection._statements.get.side_effect = slow_status
+
+        with pytest.raises(ResultsNotReadyError, match="30"):
+            next(reader)
+
+    def test_a_status_check_timing_out_within_the_window_is_retried(
+        self,
+        mock_connection,
+        mock_statement_with_schema,
+        status,
+        fake_clock,
+    ):
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.SNAPSHOT,
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+        mock_connection._statements.get.side_effect = RequestTimeoutError("status check timed out")
+
+        assert list(reader) == [(1, "n1", 100)]
+
+    def test_a_nonblocking_fetch_surfaces_a_status_check_timeout(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.STREAMING_QUERY,
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+        mock_connection._statements.get.side_effect = RequestTimeoutError("status check timed out")
+
+        with pytest.raises(RequestTimeoutError):
+            reader.fetchone()
+        assert reader.fetchone() == (1, "n1", 100)  # state intact: the caller's retry works
+
+    def test_a_retry_pause_is_capped_by_the_window_and_no_request_outlives_it(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        """A pacing pause longer than the window left must not overrun it, nor be followed by a
+        request the window can't wait for: the read reports not ready at the deadline."""
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.SNAPSHOT,
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+        mock_connection.statement_results_page_fetch_pause_secs = self.WINDOW_SECS + 10
+
+        with pytest.raises(ResultsNotReadyError, match="30"):
+            next(reader)
+
+        assert sum(self.slept) == pytest.approx(self.WINDOW_SECS)
+        assert mock_connection._get_statement_results.call_count == 1
+
+    def test_a_retry_pause_that_fits_the_window_is_served_whole(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.SNAPSHOT,
+            self._not_ready(),
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+        mock_connection.statement_results_page_fetch_pause_secs = 10.0
+
+        assert list(reader) == [(1, "n1", 100)]
+        assert self.slept == [pytest.approx(10.0), pytest.approx(10.0)]
+
+    def test_not_ready_answers_are_counted_apart_from_pages(
+        self, mock_connection, mock_statement_with_schema, status
+    ):
+        reader = self._reader(
+            mock_connection,
+            mock_statement_with_schema,
+            ExecutionMode.SNAPSHOT,
+            self._not_ready(),
+            self._not_ready(),
+            (self._rows(1), None),
+        )
+
+        assert reader.fetchall() == [(1, "n1", 100)]
+        assert reader.metrics.not_ready_fetches == 2
+        assert reader.metrics.total_page_fetches == 1
+
+    def test_not_ready_requests_count_toward_fetch_request_time(
+        self, mock_connection, mock_statement_with_schema, status, fake_clock
+    ):
+        reader = self._reader(mock_connection, mock_statement_with_schema, ExecutionMode.SNAPSHOT)
+        answers = iter([(self._not_ready(), 2.0), (self._not_ready(), 3.0), (self._rows(1), 0.5)])
+
+        def fetch(*_args, ctx):
+            answer, secs = next(answers)
+            fake_clock[0] += secs
+            if isinstance(answer, ResultsNotReadyError):
+                raise answer
+            return answer, None
+
+        mock_connection._get_statement_results.side_effect = fetch
+
+        assert reader.fetchall() == [(1, "n1", 100)]
+        assert reader.metrics.fetch_request_secs == pytest.approx(5.5)

@@ -1,5 +1,6 @@
 import re
 from collections import deque
+from collections.abc import Callable
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +17,16 @@ from confluent_sql.result_readers import (
 )
 from confluent_sql.statement import ChangelogRow, Op, Phase
 from tests.unit.conftest import StatementFactory
+
+
+def _serving(fetch: Callable[..., object]) -> Callable[..., bool]:
+    """Adapt a test's stand-in for `_fetch_next_page` to its contract: True for a served page."""
+
+    def fetch_next_page(ctx: Context = BACKGROUND) -> bool:
+        fetch(ctx)
+        return True
+
+    return fetch_next_page
 
 
 @pytest.fixture
@@ -100,7 +111,7 @@ class TestFetchMethods:
             append_only_reader._results.extend([("fetched_row1",), ("fetched_row2",)])
             append_only_reader._next_page = None
 
-        append_only_reader._fetch_next_page = mock_fetch_next_page
+        append_only_reader._fetch_next_page = _serving(mock_fetch_next_page)
 
         # Set up reader with 2 buffered results and indicate more pages available
         append_only_reader._results = deque([("row1",), ("row2",)])
@@ -144,7 +155,7 @@ class TestFetchMethods:
             )
             append_only_reader._next_page = "next_page" if fetch_tracker["count"] < 2 else None
 
-        append_only_reader._fetch_next_page = mock_fetch_next_page
+        append_only_reader._fetch_next_page = _serving(mock_fetch_next_page)
 
         # Start with 2 buffered results
         append_only_reader._results = deque([("initial_row1",), ("initial_row2",)])
@@ -189,7 +200,7 @@ class TestFetchMethods:
             append_only_reader._results = deque([("row1",), ("row2",), ("row3",)])
             append_only_reader._next_page = "more_pages"  # More pages available
 
-        append_only_reader._fetch_next_page = mock_fetch_next_page
+        append_only_reader._fetch_next_page = _serving(mock_fetch_next_page)
         append_only_reader._results = deque()  # Start with empty buffer
 
         # Request 10 results but only 3 are fetched
@@ -209,7 +220,7 @@ class TestFetchMethods:
             append_only_reader._results = deque()
             append_only_reader._next_page = None
 
-        append_only_reader._fetch_next_page = mock_fetch_next_page
+        append_only_reader._fetch_next_page = _serving(mock_fetch_next_page)
         append_only_reader._results = deque()  # Empty buffer
         append_only_reader._fetch_next_page_called = False
 
@@ -243,7 +254,7 @@ class TestFetchMethods:
                 reader._results.extend([("row5",)])
                 reader._next_page = None
 
-        reader._fetch_next_page = mock_fetch_next_page
+        reader._fetch_next_page = _serving(mock_fetch_next_page)
         reader._results = deque()
 
         # Request 5 results - should fetch multiple pages to fulfill request
@@ -272,7 +283,7 @@ class TestFetchMethods:
             reader._results = deque([("row1",), ("row2",), ("row3",)])
             reader._next_page = "more_pages"
 
-        reader._fetch_next_page = mock_fetch_next_page
+        reader._fetch_next_page = _serving(mock_fetch_next_page)
         reader._results = deque()
 
         # Request 5 results - should only fetch once in streaming mode
@@ -310,7 +321,7 @@ class TestFetchMethods:
                 append_only_reader._results = deque([("row1",)])
                 append_only_reader._next_page = None  # No more pages
 
-        append_only_reader._fetch_next_page = mock_fetch_next_page
+        append_only_reader._fetch_next_page = _serving(mock_fetch_next_page)
 
         # First fetchone - no data yet but more may come
         result = append_only_reader.fetchone()
@@ -354,7 +365,7 @@ class TestFetchMethods:
                 reader._next_page = None
                 reader._fetch_next_page_called = True
 
-        reader._fetch_next_page = mock_fetch_next_page
+        reader._fetch_next_page = _serving(mock_fetch_next_page)
         reader._results = deque()  # Start with empty buffer
 
         # First fetchone() - should fetch once and return row1
@@ -387,7 +398,7 @@ class TestFetchMethods:
             reader._next_page = None
             reader._fetch_next_page_called = True
 
-        reader._fetch_next_page = mock_fetch_for_third_call
+        reader._fetch_next_page = _serving(mock_fetch_for_third_call)
 
         # This fetchone() SHOULD fetch because there are more pages
         result = reader.fetchone()
@@ -462,7 +473,7 @@ class TestIteration:
             append_only_reader._next_page = None  # No more pages after this
             append_only_reader._fetch_next_page_called = True  # Mark that fetch was called
 
-        append_only_reader._fetch_next_page = mock_fetch_next_page
+        append_only_reader._fetch_next_page = _serving(mock_fetch_next_page)
 
         # Iterate over the reader to trigger fetching
         collected = []
@@ -483,7 +494,7 @@ class TestIteration:
             append_only_reader._next_page = None
             append_only_reader._fetch_next_page_called = True  # Mark that fetch was called
 
-        append_only_reader._fetch_next_page = mock_fetch_next_page
+        append_only_reader._fetch_next_page = _serving(mock_fetch_next_page)
 
         # Iterate over the reader and collect results
         collected = []
@@ -508,7 +519,7 @@ class TestIteration:
             reader._next_page = None
             reader._fetch_next_page_called = True  # Mark that fetch was called
 
-        reader._fetch_next_page = mock_fetch_next_page
+        reader._fetch_next_page = _serving(mock_fetch_next_page)
 
         # Iterate over the reader and collect results
         collected = []
@@ -586,7 +597,7 @@ class TestFetchNextPage:
             append_only_reader._next_page = None
             append_only_reader._fetch_next_page_called = True  # Mark that fetch was called
 
-        append_only_reader._fetch_next_page = mock_fetch_next_page
+        append_only_reader._fetch_next_page = _serving(mock_fetch_next_page)
 
         # Iterate over the reader to trigger fetching
         collected = []
@@ -699,7 +710,7 @@ class TestChangelogEventReader:
                 )
                 reader._next_page = None
 
-        reader._fetch_next_page = mock_fetch_next_page
+        reader._fetch_next_page = _serving(mock_fetch_next_page)
         reader._results = deque()
 
         # Request 4 results - should fetch multiple pages to fulfill request

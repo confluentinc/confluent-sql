@@ -20,10 +20,13 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+import httpx
+
 from .context import BACKGROUND, Context
 from .exceptions import (
     InterfaceError,
     OperationalError,
+    ResultsNotReadyError,
     StatementDeletedError,
     StatementNotFoundError,
 )
@@ -297,21 +300,42 @@ class StatementsApi:
             URL of the next page, or None if there is none.
 
         Raises:
+            ResultsNotReadyError: If the results can't be read yet: a 409 "not ready" (just after
+                submission), or a 200 with no data (a statement failing at run time answers so even
+                before its status says FAILED, and a just-deleted one does for a moment). Only the
+                statement's status can tell which.
             StatementDeletedError: If the statement has been deleted (404, or a 200 whose body says
                 so).
-            OperationalError: If the fetch fails for any other reason.
+            OperationalError: If the fetch fails for any other reason, an unrelated 409 included.
         """
 
-        def deleted(detail: str = "") -> StatementDeletedError:
+        def deleted() -> StatementDeletedError:
             return StatementDeletedError(
-                f"Statement '{statement_name}' has been deleted{detail}", statement_name
+                f"Statement '{statement_name}' has been deleted", statement_name
             )
+
+        def not_ready(why: str, http_status_code: int | None = None) -> ResultsNotReadyError:
+            return ResultsNotReadyError(
+                f"Results for statement '{statement_name}' are not ready ({why})",
+                statement_name,
+                http_status_code=http_status_code,
+            )
+
+        def conflict(response: httpx.Response) -> OperationalError:
+            # The live "not ready" 409 says so in its detail; any other 409 is a real error, given
+            # the standard translation's message.
+            detail = extract_error_detail(response)
+            if "not ready" in detail.lower():
+                return not_ready("409", http_status_code=409)
+            return OperationalError(f"error sending request '409' - {detail}", http_status_code=409)
 
         if next_url is None:
             next_url = f"{self._STATEMENTS_PATH}/{statement_name}/results"
 
         response = self._request(
-            next_url, ctx=ctx, status_exceptions={404: lambda _response: deleted()}
+            next_url,
+            ctx=ctx,
+            status_exceptions={404: lambda _response: deleted(), 409: conflict},
         ).json()
 
         # Some responses are a 200 carrying an error (or nothing) instead of a proper status.
@@ -325,14 +349,37 @@ class StatementsApi:
                 if error.get("code") == 404 or "not found" in str(error).lower():
                     raise deleted()
                 raise OperationalError(f"Error fetching results: {error}")
-            # No error but no data either: treat as deleted.
-            raise deleted(" or returned invalid response")
+            # No error but no data either: what a failing (or just-deleted) statement answers.
+            raise not_ready("no data")
 
         # 'op' may be omitted, in which case the row is an INSERT (0).
         results = [ChangelogRow(r.get("op", 0), r["row"]) for r in data_list]
 
         logger.info(f"got {len(results)} changelog rows for statement {statement_name}")
         return (results, response.get("metadata", {}).get("next") or None)
+
+    def latest_exception_message(
+        self, statement_name: str, *, ctx: Context = BACKGROUND
+    ) -> str | None:
+        """The message of the latest entry in the statement's `/exceptions` list, or None if the
+        list is empty or can't be read. A run-time failure's status detail only paraphrases its
+        cause ("a value could not be converted to a numeric"); this names it ("Failed to parse
+        number: Invalid character found."). Best effort: it only decorates a failure being
+        reported, so it never raises."""
+        try:
+            entries = (
+                self._request(f"{self._STATEMENTS_PATH}/{statement_name}/exceptions", ctx=ctx)
+                .json()
+                .get("data")
+            ) or []
+        except (OperationalError, ValueError, AttributeError) as e:
+            logger.info(f"Couldn't read the exceptions of statement '{statement_name}': {e}")
+            return None
+        messages = [e for e in entries if isinstance(e, dict) and e.get("message")]
+        if not messages:
+            return None
+        latest = max(messages, key=lambda e: str(e.get("timestamp", "")))
+        return str(latest["message"])
 
     # --- Delete and stop
 
