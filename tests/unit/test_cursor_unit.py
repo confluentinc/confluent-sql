@@ -197,9 +197,37 @@ class TestExecute:
 
         # Verify that _raise_if_statement_is_broken was called, after the cursor had refreshed
         # _statement to the FAILED state it inspects.
-        raise_if_broken_mock.assert_called_once_with()
+        raise_if_broken_mock.assert_called_once()
+        (ctx,) = raise_if_broken_mock.call_args.args
+        assert ctx.remaining_secs() is not None  # the readiness wait's deadline, forwarded
         assert mock_connection_cursor._statement is not None
         assert mock_connection_cursor._statement.phase.name == "FAILED"
+
+    def test_execute_names_a_failed_statements_cause_from_its_exceptions(
+        self,
+        mock_connection_cursor: Cursor,
+        statement_response_factory: StatementResponseFactory,
+    ):
+        """A run-time failure's status detail only paraphrases it; the FAILED error also carries
+        the latest /exceptions message, as the result readers' does (#357)."""
+        connection = mock_connection_cursor._connection
+        connection._get_statement.return_value = statement_response_factory(  # type: ignore
+            phase="FAILED", status_detail="a value could not be converted to a numeric"
+        )
+        connection._statements.latest_exception_message.return_value = (  # type: ignore
+            "Failed to parse number: Invalid character found."
+        )
+
+        with pytest.raises(OperationalError) as exc_info:
+            mock_connection_cursor.execute("SELECT 1 AS col")
+
+        message = str(exc_info.value)
+        assert "failed: a value could not be converted to a numeric" in message
+        assert message.endswith("Cause: Failed to parse number: Invalid character found.")
+        # The lookup is bounded by the readiness wait's deadline, not unbounded (BACKGROUND), so
+        # decorating the error can't run past execute(timeout=...).
+        lookup = connection._statements.latest_exception_message  # type: ignore
+        assert lookup.call_args.kwargs["ctx"].remaining_secs() is not None  # type: ignore
 
     def test_execute_calls_raise_if_statement_is_broken_for_degraded_statement(
         self,
@@ -228,7 +256,9 @@ class TestExecute:
 
         # Verify that _raise_if_statement_is_broken was called, after the cursor had refreshed
         # _statement to the DEGRADED state it inspects.
-        raise_if_broken_mock.assert_called_once_with()
+        raise_if_broken_mock.assert_called_once()
+        (ctx,) = raise_if_broken_mock.call_args.args
+        assert ctx.remaining_secs() is not None  # the readiness wait's deadline, forwarded
         assert mock_connection_cursor._statement is not None
         assert mock_connection_cursor._statement.phase.name == "DEGRADED"
 
@@ -264,7 +294,9 @@ class TestExecute:
 
         # Verify that _raise_if_statement_is_broken was called, after the cursor had refreshed
         # _statement to the pool-exhausted state it inspects.
-        raise_if_broken_mock.assert_called_once_with()
+        raise_if_broken_mock.assert_called_once()
+        (ctx,) = raise_if_broken_mock.call_args.args
+        assert ctx.remaining_secs() is not None  # the readiness wait's deadline, forwarded
         assert mock_connection_cursor._statement is not None
         assert mock_connection_cursor._statement.phase.name == "PENDING"
         assert mock_connection_cursor._statement.is_pool_exhausted

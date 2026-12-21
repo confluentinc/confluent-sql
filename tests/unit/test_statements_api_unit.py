@@ -16,6 +16,7 @@ import pytest
 from confluent_sql import (
     InterfaceError,
     OperationalError,
+    ResultsNotReadyError,
     StatementDeletedError,
     StatementNotFoundError,
 )
@@ -539,6 +540,55 @@ class TestList:
         assert [c["params"].get("page_token") for c in request.calls] == [None, "tok2"]
 
 
+class TestLatestExceptionMessage:
+    """The cause a FAILED statement's error names (#357): best effort, never raising."""
+
+    @staticmethod
+    def _exceptions(*entries: dict) -> httpx.Response:
+        return _response(200, {"kind": "StatementExceptionList", "data": list(entries)})
+
+    def test_reads_the_statements_exceptions_list(self):
+        request = FakeRequester(
+            self._exceptions(
+                {"message": "Failed to parse number: Invalid character found.", "timestamp": "t"}
+            )
+        )
+        message = _api(request).latest_exception_message("s1")
+
+        assert request.last["url"] == "/statements/s1/exceptions"
+        assert message == "Failed to parse number: Invalid character found."
+
+    def test_picks_the_latest_by_timestamp(self):
+        request = FakeRequester(
+            self._exceptions(
+                {"message": "older", "timestamp": "2026-12-21T17:27:50.401Z"},
+                {"message": "newer", "timestamp": "2026-12-21T17:27:56.038Z"},
+                {"message": "oldest", "timestamp": "2026-12-21T17:27:01.000Z"},
+            )
+        )
+
+        assert _api(request).latest_exception_message("s1") == "newer"
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            _response(200, {"data": []}),  # live: validation and group-offsets failures
+            _response(200, {"data": [{"name": "x"}]}),  # an entry without a message
+            _response(200, {}),
+            _response(500, {"errors": [{"detail": "kaboom"}]}),
+            _response(404),
+        ],
+    )
+    def test_none_when_there_is_nothing_to_say_or_the_read_fails(self, response):
+        assert _api(FakeRequester(response)).latest_exception_message("s1") is None
+
+    def test_forwards_the_context(self):
+        request = FakeRequester(self._exceptions())
+        _api(request).latest_exception_message("s1", ctx=BACKGROUND)
+
+        assert request.last["ctx"] is BACKGROUND
+
+
 class TestGetResultsPage:
     @staticmethod
     def _results(rows: list[dict], next_url: str | None = None) -> httpx.Response:
@@ -580,8 +630,6 @@ class TestGetResultsPage:
     @pytest.mark.parametrize(
         "body",
         [
-            {"results": {}},  # no data at all
-            {"results": None},  # a null results object is "no data" too, not a crash
             {"error": {"code": 404, "message": "gone"}},
             {"error": {"code": 400, "message": "statement not found"}},
         ],
@@ -589,6 +637,47 @@ class TestGetResultsPage:
     def test_a_200_carrying_a_gone_payload_means_deleted(self, body: dict):
         with pytest.raises(StatementDeletedError):
             _api(FakeRequester(_response(200, body))).get_results_page("s1", None)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # What a statement failing at run time answers, live, even while its status still
+            # says RUNNING; and what a just-deleted one answers for a moment (#357).
+            {"results": {"data": None}, "metadata": {"next": "https://flink/p2"}},
+            {"results": {}},  # no data at all
+            {"results": None},  # a null results object is "no data" too, not a crash
+        ],
+    )
+    def test_a_200_without_data_is_not_ready_not_deleted(self, body: dict):
+        """Only the statement's status can say whether it failed, was deleted or is still on its
+        way, so this is "not ready", for the reader to look into."""
+        with pytest.raises(ResultsNotReadyError) as exc_info:
+            _api(FakeRequester(_response(200, body))).get_results_page("s1", None)
+
+        assert not isinstance(exc_info.value, StatementDeletedError)
+        assert exc_info.value.statement_name == "s1"
+
+    def test_a_409_not_ready_is_results_not_ready(self):
+        """The live 409 for about the first second after submission (#357)."""
+        body = {
+            "errors": [
+                {"id": "5ba4", "status": "409", "detail": "Results for Statement=s1 not ready"}
+            ]
+        }
+        with pytest.raises(ResultsNotReadyError) as exc_info:
+            _api(FakeRequester(_response(409, body))).get_results_page("s1", None)
+
+        assert exc_info.value.statement_name == "s1"
+        assert exc_info.value.http_status_code == 409
+        assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    def test_an_unrelated_409_is_operational(self):
+        body = {"errors": [{"status": "409", "detail": "Conflict: something else entirely"}]}
+        with pytest.raises(OperationalError, match="something else entirely") as exc_info:
+            _api(FakeRequester(_response(409, body))).get_results_page("s1", None)
+
+        assert not isinstance(exc_info.value, ResultsNotReadyError)
+        assert exc_info.value.http_status_code == 409
 
     def test_a_200_carrying_another_error_is_operational(self):
         body = {"error": {"code": 500, "message": "kaboom"}}
