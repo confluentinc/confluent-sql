@@ -537,9 +537,8 @@ class TestIteration:
 
 class TestFetchNextPage:
     def test_raises_if_statement_not_ready(self, append_only_reader: AppendOnlyResultReader):
-        # Append-only statements in streaming mode are ready when RUNNING.
-        # But a statement in PENDING phase is never ready, so test that instead.
-        append_only_reader._statement._phase = Phase.PENDING
+        # A query is ready while PENDING or RUNNING; one that is stopping is not.
+        append_only_reader._statement._phase = Phase.STOPPING
 
         with pytest.raises(InterfaceError, match="Statement is not ready"):
             append_only_reader._fetch_next_page()

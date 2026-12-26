@@ -20,24 +20,23 @@ from tests.conftest import dataplane_httpx
 
 
 def _start_running_streaming_statement(connection, table_name, statement_name):
-    """Launch an unbounded streaming SELECT (stays RUNNING) and return the (cursor, statement)."""
+    """Launch an unbounded streaming SELECT (stays RUNNING) and return the (cursor, statement)
+    once it is RUNNING. execute() returns it as soon as it has traits, often still PENDING
+    (#357), so wait for RUNNING here."""
     cursor = connection.cursor(mode=ExecutionMode.STREAMING_QUERY)
     cursor.execute(f"SELECT * FROM {table_name}", statement_name=statement_name)
-    assert cursor.statement.is_running, (
-        f"Expected streaming statement to be RUNNING, got {cursor.statement.phase.value}"
-    )
-    return cursor, cursor.statement
+    return cursor, _poll_until_phase(connection, statement_name, Phase.RUNNING)
 
 
-def _poll_until_stopped(connection, statement_name, timeout_seconds=60):
-    """Poll get_statement until the named statement is STOPPED or timeout."""
+def _poll_until_phase(connection, statement_name, phase, timeout_seconds=60):
+    """Poll get_statement until the named statement is in `phase`, or timeout."""
     start = time.monotonic()
     while time.monotonic() - start < timeout_seconds:
         statement = connection.get_statement(statement_name)
-        if statement.is_stopped:
+        if statement.phase is phase:
             return statement
         time.sleep(0.5)
-    raise TimeoutError(f"Statement '{statement_name}' not STOPPED after {timeout_seconds}s")
+    raise TimeoutError(f"Statement '{statement_name}' not {phase.value} after {timeout_seconds}s")
 
 
 def _wait_for_row(cursor, timeout_seconds=5):
@@ -479,7 +478,7 @@ class TestStopStatement:
             )
             assert result.stop_requested
 
-            settled = _poll_until_stopped(table_connection, cleaned_up_statement_name)
+            settled = _poll_until_phase(table_connection, cleaned_up_statement_name, Phase.STOPPED)
             assert settled.is_stopped
         finally:
             cursor.close()
@@ -550,7 +549,8 @@ class TestStopStatement:
             cursor.execute(
                 f"SELECT * FROM {test_table_name}", statement_name=cleaned_up_statement_name
             )
-            assert cursor.statement.is_running
+            # execute() may return it still PENDING (#357); stop it once RUNNING.
+            _poll_until_phase(table_connection, cleaned_up_statement_name, Phase.RUNNING)
 
             stopped = cursor.stop_statement(wait_for_stopped=True)
             assert stopped.is_stopped
