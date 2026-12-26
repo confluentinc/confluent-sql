@@ -100,7 +100,7 @@ markers = [
     "slow: mark a test as a slow (longer than a few seconds integration) test",
     "typeconv: mark a test as a type conversion test",
     "oauth: mark a test as exercising the interactive OAuth login (unit or integration)",
-    "fetch_readiness: the #357 fetch-readiness matrix, one statement per readiness clause run through to correct results; the before/after check for readiness changes",
+    "fetch_readiness: the #357 fetch-readiness matrix, one statement per readiness clause run through to correct results; the before/after check for readiness changes; run with -n 6 --dist=load",
 ]
 
 [project.optional-dependencies]
