@@ -1216,6 +1216,15 @@ Additional exceptions for streaming query lifecycle:
 | `StatementStoppedError`     | `OperationalError`      | Streaming statement stops unexpectedly during iteration, or any statement reaches `STOPPED` while `execute()` waits for it |
 | `StatementDeletedError`     | `StatementStoppedError` | Statement was deleted (404 from server)                                                                                    |
 | `ComputePoolExhaustedError` | `OperationalError`      | Compute pool has no available resources                                                                                    |
+| `ResultsNotReadyError`      | `OperationalError`      | A blocking read's `statement_results_response_wallclock_secs` window ran out while the results were still not readable      |
+
+While results aren't readable yet (`/results` answers 409 "not ready" just after submission, or a
+page with no data for a statement that is failing), the readers check the statement's status and
+ask again: a non-blocking fetch returns nothing, and a blocking one keeps trying within its window.
+A statement found FAILED raises `OperationalError`, whose message ends with the cause from its
+`/exceptions` list when there is one (`Cause: Failed to parse number: ...`). A statement that has
+COMPLETED but whose results still aren't readable 10 seconds on raises `OperationalError`
+("completed, but its results could not be read") instead of being asked about forever.
 
 **`StatementStoppedError` Attributes:**
 

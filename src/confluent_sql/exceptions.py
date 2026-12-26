@@ -193,6 +193,32 @@ class StatementDeletedError(StatementStoppedError):
         super().__init__(message, statement_name, statement=None, phase=None)
 
 
+class ResultsNotReadyError(OperationalError):
+    """
+    Exception raised when a statement's results can't be read yet.
+
+    `/results` answers this way in two situations:
+
+    - With a 409 "not ready", for about the first second after submission.
+    - With a 200 carrying no data. A statement failing at run time answers like this, sometimes
+      seconds before its status says FAILED, and so does a statement for a moment after it is
+      deleted.
+
+    Only the statement's status can tell those apart, so the result readers treat this as "nothing
+    yet": they check the status (raising if the statement failed, stopped or was deleted) and ask
+    again. It reaches a caller only when a blocking read's window runs out first.
+
+    This is a subclass of OperationalError.
+
+    Attributes:
+        statement_name: The name of the statement whose results were asked for.
+    """
+
+    def __init__(self, message: str, statement_name: str, http_status_code: int | None = None):
+        super().__init__(message, http_status_code=http_status_code)
+        self.statement_name = statement_name
+
+
 class StatementNotFoundError(OperationalError):
     """
     Exception raised when attempting to retrieve a statement that does not exist.
