@@ -25,6 +25,7 @@ from confluent_sql import (
 )
 from confluent_sql.auth import FlinkBearerAuth
 from confluent_sql.connection import connect
+from confluent_sql.context import BACKGROUND
 from confluent_sql.credentials import (
     _API_KEY_SCOPE_LIST,
     AuthMethod,
@@ -188,6 +189,21 @@ class TestSendWithPolicy:
 
         reauthenticate.assert_called_once_with()
         assert do_request.call_count == 2
+
+    def test_auto_policy_raises_for_a_request_that_refuses_interactive_reauth(self) -> None:
+        """A request made where blocking on a browser login would be wrong (cursor.close(), say)
+        passes a Context refusing it: the failure is raised for the caller to handle."""
+        auth = ConnectionCredentials(reauth="auto")
+        do_request = Mock(side_effect=_reauth_required())
+
+        with (
+            patch("confluent_sql.credentials.oauth_reauthenticate") as reauthenticate,
+            pytest.raises(ReauthenticationRequired),
+        ):
+            auth.send_with_policy(do_request, BACKGROUND.without_interactive_reauth())
+
+        reauthenticate.assert_not_called()
+        do_request.assert_called_once()
 
     def test_auto_policy_does_not_retry_a_second_time(self) -> None:
         auth = ConnectionCredentials(reauth="auto")

@@ -33,6 +33,7 @@ from .exceptions import (
     InterfaceError,
     OperationalError,
     ProgrammingError,
+    StatementNotFoundError,
 )
 from .execution_mode import ExecutionMode
 from .polling import poll_until
@@ -166,6 +167,10 @@ class Cursor(Generic[RowT_co]):
 
         # Statement execution state
         self._statement: Statement | None = None
+        # Did execute() let the driver name the statement (`dbapi-{uuid4}`, never reused)? Only
+        # then may close() look up a statement by name and delete what it finds: see
+        # _is_deletable_on_close.
+        self._statement_name_is_generated = False
         self._result_reader: AppendOnlyResultReader | ChangelogEventReader | None = None
 
     @property
@@ -260,7 +265,10 @@ class Cursor(Generic[RowT_co]):
                     its compute pool is exhausted. A snapshot write or DDL statement waits for
                     completion; a streaming one, for RUNNING.
             statement_name: Optional name for the statement (defaults to DB-API UUID
-                            if not provided)
+                            if not provided). close() deletes a caller-named statement only if
+                            this cursor already saw it settled, never after a fresh lookup by
+                            name: a name can be reused, and the API's DELETE can't be made
+                            conditional on the statement's identity.
             statement_labels: Optional list of labels for the statement. Labels can be used to
                              group and manage related statements. Each label will be
                              prefixed with "user.confluent.io/" when stored but you only
@@ -329,6 +337,7 @@ class Cursor(Generic[RowT_co]):
         self._next_page = None
 
         # Now submit the statement ...
+        self._statement_name_is_generated = statement_name is None
         self._statement = self._submit_statement(
             statement_text,
             parameters,
@@ -554,23 +563,76 @@ class Cursor(Generic[RowT_co]):
 
         If the statement is in a deletable state, it will also attempt to
         delete the statement from the server to free server-side resources.
+        `execute()` returns a query while it is still PENDING or RUNNING (#357), so if the
+        cursor's copy of the statement hasn't settled, the server is asked first, but only for a
+        statement the driver named (see `execute()`'s `statement_name`). That status
+        check gets `Timeouts.httpx_request_timeout_secs` as a budget, not a hard cap: each phase
+        of each HTTP attempt is capped at the time left, and a retry is begun only if the time
+        left outlasts its backoff sleep (checked before sleeping, so a late wake-up can still
+        begin one with very little time left). An OAuth token refresh the check sets off runs
+        on its own HTTP timeouts. A failed check is logged, not raised. Neither the
+        check nor the deletion ever waits on an OAuth browser login: an expired session fails
+        them instead.
 
         Active statements (e.g., running streaming queries) will not be deleted.
         """
         if not self._closed:
-            if self._statement is not None and self._statement.is_deletable:
+            statement = self._statement
+            if statement is not None and self._is_deletable_on_close(statement):
                 try:
-                    # Delete the statement server-side. Our handle on it will then smell
-                    # `.is_deleted` as true.
-                    self.delete_statement()
+                    # Marks `statement` deleted: the very object `cursor.statement` handed out.
+                    self._connection._statements.delete(
+                        statement, ctx=BACKGROUND.without_interactive_reauth()
+                    )
                 except Exception as e:
                     logger.error(
-                        f"Error deleting statement {self._statement.name} during cursor close: {e}"
+                        f"Error deleting statement {statement.name} during cursor close: {e}"
                     )
 
             self.rowcount = -1
             self._closed = True
             self._result_reader = None
+
+    def _is_deletable_on_close(self, statement: Statement) -> bool:
+        """For close(): should `statement` be deleted? A copy already terminal decides by
+        itself. One not yet terminal may have settled since it was last seen, so the server's
+        copy decides, but only if the driver generated its name. The statements API's DELETE is
+        by name alone, with no `uid`/`resource_version` precondition, so a caller's name could
+        pass to another statement between our lookup and our DELETE. A generated
+        `dbapi-{uuid4}` name is never reused; a caller's may be."""
+        if statement.is_deleted:
+            return False
+        if statement.phase.is_terminal:
+            return statement.is_deletable
+        if not self._statement_name_is_generated:
+            return False
+        current = self._server_copy_for_close(statement)
+        return current is not None and current.is_deletable
+
+    def _server_copy_for_close(self, statement: Statement) -> Statement | None:
+        """The server's current copy of `statement`, or None when there is none to act on.
+
+        The copy is only consulted, never adopted: the cursor keeps the object it handed out, so
+        a caller holding it sees it marked deleted. A statement found gone is marked deleted, and
+        so is one whose name now belongs to a different server UID (this cursor's own statement
+        was deleted). Any other failure is logged and leaves it be."""
+        # Bounded, so close() can't hang through a slow GET's retries, and never blocking on an
+        # OAuth browser login: an expired session just fails the check.
+        ctx = BACKGROUND.with_timeout(
+            self._connection.timeouts.httpx_request_timeout_secs
+        ).without_interactive_reauth()
+        try:
+            current = self._connection._statements.get(statement.name, ctx=ctx)
+        except StatementNotFoundError:
+            statement.set_deleted()
+            return None
+        except Exception as e:
+            logger.warning(f"Could not refresh statement {statement.name} during close: {e}")
+            return None
+        if current.statement_id != statement.statement_id:
+            statement.set_deleted()
+            return None
+        return current
 
     def setinputsizes(self, sizes: Any) -> None:
         """
